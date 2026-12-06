@@ -209,6 +209,18 @@ let ownsBackendProcess = false;
 // splash wait can log spawn->first-200 timings the release gate asserts on.
 let backendSpawnAtMs = 0;
 let backendMonitorTimer = null;
+// 2026-12-06, customer edge: ONE backend start at a time. startBackend() clears
+// nothing itself, but between "old one stopped" and "new one spawned" it spends
+// seconds probing ports 8000-8009 - and in that gap the 10 s supervisor saw no
+// backend and started a second one. The in-flight promise makes every caller
+// share the start that is already running.
+let backendStartPromise = null;
+// Children we stopped on purpose. Their exit is not a crash and must not
+// trigger the crash-respawn path (which would start yet another backend).
+const deliberatelyStoppedProcs = new WeakSet();
+// Last "[trustnode][boot] state: ..." line the backend printed, so the splash
+// can say WHAT it is doing instead of only how long it has taken.
+let backendBootState = "";
 const APP_DISPLAY_NAME = "TrustNode";
 const APP_WINDOW_TITLE = "TrustNode";
 const BACKEND_EXE_NAME = "trustnode-service.exe";
@@ -301,7 +313,12 @@ function sweepStaleBackend() {
         timeout: 4000,
       });
       bootLog(`stale backend swept: ${imageName}`);
-    } catch (_) { /* nothing to kill is the happy path */ }
+    } catch (err) {
+      // 128 = no such process: the happy path. Anything else (access denied
+      // for a service started as administrator) used to vanish here.
+      const status = err && err.status;
+      if (status !== 128) bootLog(`stale backend sweep for ${imageName} failed (taskkill status ${status ?? "?"})`);
+    }
   }
 }
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -853,8 +870,23 @@ async function respawnBackendWithBackoff(lastExitCode) {
   }
 }
 
-async function startBackend() {
+function startBackend() {
+  if (backendStartPromise) return backendStartPromise;
+  backendStartPromise = startBackendOnce().finally(() => { backendStartPromise = null; });
+  return backendStartPromise;
+}
+
+// True once the app is shutting down or the boot was aborted: nothing may be
+// started any more. On 2026-12-05 a supervisor restart that began just before
+// the user closed the splash finished AFTER the teardown and left a backend
+// (pid 2420) running with no app around it.
+function backendStartsForbidden() {
+  return quitting || app.isQuiting || bootPhase === "aborted";
+}
+
+async function startBackendOnce() {
   if (backendProc) return;
+  if (backendStartsForbidden()) return;
 
   const target = await resolveBackendTarget();
   currentBackendHost = target.host;
@@ -996,6 +1028,15 @@ async function startBackend() {
     TRUSTNODE_PARENT_PID: String(process.pid)
   };
 
+  // The awaits above (port probes) take seconds; the app may have started
+  // closing meanwhile, or another start may have won. Check again right here.
+  if (backendStartsForbidden()) {
+    logBackend("Backend start cancelled: the app is closing.");
+    return;
+  }
+  if (backendProc) return;
+
+  backendBootState = "";
   if (process.env.TRUSTNODE_BACKEND_CMD) {
     backendProc = spawn(process.env.TRUSTNODE_BACKEND_CMD, {
       shell: true,
@@ -1029,7 +1070,12 @@ async function startBackend() {
   logBackend(`Backend spawned pid=${backendProc?.pid ?? "?"} target=http://${currentBackendHost}:${currentBackendPort}`);
 
   backendProc.stdout?.on("data", (chunk) => {
-    logBackend(`STDOUT ${String(chunk).trim()}`);
+    const text = String(chunk);
+    logBackend(`STDOUT ${text.trim()}`);
+    const states = text.match(/\[trustnode\]\[boot\] state: [^\r\n]*/g);
+    if (states && states.length) {
+      backendBootState = states[states.length - 1].replace("[trustnode][boot] state: ", "").trim();
+    }
   });
   backendProc.stderr?.on("data", (chunk) => {
     logBackend(`STDERR ${String(chunk).trim()}`);
@@ -1048,6 +1094,13 @@ async function startBackend() {
   // and I have to start it manually" actually was.
   const thisProc = backendProc;
   backendProc.on("exit", (code) => {
+    if (deliberatelyStoppedProcs.has(thisProc)) {
+      // We stopped it (Retry, Restart Backend, quit). taskkill /F always ends
+      // with code 1, which used to read as a crash and start ANOTHER backend.
+      logBackend(`Backend pid=${thisProc?.pid ?? "?"} stopped as requested (code ${code ?? "null"})`);
+      if (backendProc === thisProc) backendProc = null;
+      return;
+    }
     if (backendProc && backendProc !== thisProc) {
       // A superseded child exiting is expected and is NOT a crash.
       logBackend(`Ignoring exit (code=${code ?? "null"}) from superseded backend `
@@ -1071,7 +1124,10 @@ async function startBackend() {
       // something is fundamentally broken and respawning will keep
       // restarting forever; back off harder.
       setTimeout(async () => {
-        if (quitting) return;
+        if (backendStartsForbidden()) return;
+        // During boot the splash owns restarts: it shows the exit and offers
+        // "Try again". Respawning here as well made two owners for one job.
+        if (bootPhase !== "ready") return;
         const running = await findCompatibleRunningBackend();
         if (running) {
           currentBackendHost = running.host;
@@ -1095,6 +1151,7 @@ async function startBackend() {
 function stopBackend() {
   if (!backendProc || !ownsBackendProcess) return;
   const pid = backendProc.pid;
+  deliberatelyStoppedProcs.add(backendProc);
   try {
     if (process.platform === "win32" && pid) {
       // Synchronous so before-quit actually waits for the tree to die
@@ -1115,6 +1172,116 @@ function stopBackend() {
   } catch (_) {}
   backendProc = null;
   ownsBackendProcess = false;
+}
+
+// Stop the backend AND wait until the process is really gone. Retry and the
+// tray's "Restart Backend" used to start the new one at once: on 2026-12-05 the
+// old backend lived 12 s past its replacement, both holding the same database.
+// Resolves { stopped, pid }; stopped=false means it is still running (for
+// example a process started with administrator rights that we may not end).
+async function stopBackendAndWait(timeoutMs = 15000) {
+  const proc = backendProc;
+  if (!proc || !ownsBackendProcess) return { stopped: true, pid: null };
+  const pid = proc.pid;
+  const alreadyGone = proc.exitCode !== null || proc.signalCode !== null;
+  const exited = alreadyGone
+    ? Promise.resolve(true)
+    : new Promise((resolve) => proc.once("exit", () => resolve(true)));
+  stopBackend();
+  const stopped = await Promise.race([
+    exited,
+    new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+  ]);
+  if (!stopped) {
+    logBackend(`Backend pid=${pid} was still running ${Math.round(timeoutMs / 1000)} s after the stop request.`);
+  }
+  return { stopped, pid };
+}
+
+// What the backend is doing right now, in the operator's words.
+function describeBootState() {
+  const s = String(backendBootState || "");
+  if (/instantiating AppStore/i.test(s)) return "Opening the database";
+  return "Starting the service";
+}
+
+function formatElapsed(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+// PIDs of every running trustnode-service.exe, whoever started it. tasklist
+// lists processes of other users and of elevated sessions too, which is what
+// a failed taskkill cannot tell us.
+function listRunningBackendPids() {
+  if (process.platform !== "win32") return [];
+  try {
+    const out = execFileSync("tasklist.exe", ["/FI", `IMAGENAME eq ${BACKEND_EXE_NAME}`, "/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const pids = [];
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.match(/^"[^"]+","(\d+)"/);
+      if (m) pids.push(Number(m[1]));
+    }
+    return pids;
+  } catch (_) {
+    return [];
+  }
+}
+
+// 2026-12-06: before starting a backend, make sure no earlier one survived.
+// The launch sweep is a blind taskkill: it cannot end a service started with
+// administrator rights, and it said nothing when it failed. A survivor holds
+// the database, so the new backend sat in "Opening the database" until the
+// splash gave up - which the operator saw as "TrustNode does not start any
+// more". Now the survivor is named, with what to do about it.
+async function ensureNoStaleBackend() {
+  if (process.platform !== "win32" || !app.isPackaged) return;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (;;) {
+    let pids = listRunningBackendPids();
+    for (let i = 0; pids.length && i < 10; i += 1) {
+      await sleep(500);  // a swept process can take a moment to exit
+      pids = listRunningBackendPids();
+    }
+    if (pids.length) {
+      killPidsHard(pids);
+      await sleep(1000);
+      pids = listRunningBackendPids();
+    }
+    if (!pids.length) return;
+    logBackend(`An earlier TrustNode service is still running and could not be stopped: pids=${pids.join(",")}`);
+    updateSplashStatus("An earlier TrustNode service is still running");
+    let response = 1;
+    try {
+      const opts = {
+        type: "warning",
+        title: "An earlier TrustNode service is still running",
+        message: `An earlier TrustNode service (process ${pids.join(", ")}) is still running, and TrustNode could not stop it.`,
+        detail: "It was probably started with administrator rights. While it runs it holds the database, "
+          + "so a new start would only wait for it.\n\n"
+          + "To fix it: open Task Manager > Details, select trustnode-service.exe and choose End task "
+          + "(administrator rights may be needed), or restart the computer. Then press Check again.",
+        buttons: ["Check again", "Start anyway", "Quit"],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      };
+      const parent = splashWindow && !splashWindow.isDestroyed() ? splashWindow : null;
+      response = (parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)).response;
+    } catch (_) { response = 1; }
+    if (response === 0) continue;
+    if (response === 1) {
+      logBackend(`Starting anyway with an earlier service still running (pids=${pids.join(",")}).`);
+      return;
+    }
+    abortBoot("quit: an earlier TrustNode service could not be stopped", 0);
+    return;
+  }
 }
 
 // Operator 2026-06-24 (cleanup pass): removed the external watchdog
@@ -1255,6 +1422,8 @@ function buildSplashHtml() {
     font-size: 11px; color: #b91c1c; text-align: left;
     -webkit-app-region: no-drag; }
   .fail-box.visible { display: block; }
+  .fail-box.info { background: rgba(20,168,154,0.07);
+    border-color: rgba(20,168,154,0.35); color: #0f3f3a; }
   .fail-row { margin: 2px 0; }
   .actions { display: none; gap: 12px; margin-top: 4px;
     -webkit-app-region: no-drag; }
@@ -1305,12 +1474,16 @@ function buildSplashHtml() {
             return;
           }
           box.innerHTML = '';
+          var info = payload && payload.tone === 'info';
+          if (info) box.classList.add('info'); else box.classList.remove('info');
           for (var i = 0; i < failures.length; i++) {
             var d = document.createElement('div');
             d.className = 'fail-row';
-            d.textContent = '• ' + String(failures[i]);
+            d.textContent = (info ? '' : '• ') + String(failures[i]);
             box.appendChild(d);
           }
+          document.getElementById('btnRetry').textContent = (payload && payload.primaryLabel) || 'Retry';
+          document.getElementById('btnSkip').textContent = (payload && payload.secondaryLabel) || 'Skip';
           box.classList.add('visible');
           act.classList.add('visible');
           bar.classList.add('hidden');
@@ -1384,6 +1557,34 @@ function createSplashWindow() {
     splashWindow.loadURL(
       "data:text/html;charset=utf-8," + encodeURIComponent(buildSplashHtml())
     );
+    // 2026-12-05, customer edge: the splash was closed ONE second before the
+    // backend answered, after four minutes of opening the database, and the
+    // next start had to do that work again. Closing during boot still stops
+    // everything (no invisible processes), but only once the operator has
+    // confirmed it, with the reason in front of them.
+    let splashCloseConfirmed = false;
+    splashWindow.on("close", (event) => {
+      if (bootPhase !== "booting" || splashClosingByApp || splashCloseConfirmed) return;
+      event.preventDefault();
+      let choice = 1;
+      try {
+        choice = dialog.showMessageBoxSync(splashWindow, {
+          type: "warning",
+          title: "TrustNode is still starting",
+          message: `TrustNode is still starting (${describeBootState().toLowerCase()}).`,
+          detail: "Closing now stops TrustNode, and the next start has to do this work again. "
+            + "On a large database this can take several minutes; nothing is wrong and no data is lost.",
+          buttons: ["Keep starting", "Close TrustNode"],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+      } catch (_) { choice = 1; }
+      if (choice === 1) {
+        splashCloseConfirmed = true;
+        setImmediate(() => { try { if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close(); } catch (_) {} });
+      }
+    });
     splashWindow.on("closed", () => {
       splashWindow = null;
       // Operator 2026-08-21 (NO-ORPHANS): the user closing the splash while
@@ -1709,7 +1910,8 @@ function startBackendSupervisor() {
   backendMonitorTimer = setInterval(async () => {
     const alive = await checkBackendHealth(currentBackendHost, currentBackendPort);
     if (alive) return;
-    if (!backendProc) {
+    if (backendStartsForbidden()) return;
+    if (!backendProc && !backendStartPromise) {
       logBackend("Backend health check failed; attempting restart.");
       startBackend();
     }
@@ -2052,8 +2254,20 @@ function rebuildTrayMenu() {
     })(),
     {
       label: "Restart Backend",
-      click: () => {
-        stopBackend();
+      click: async () => {
+        const { stopped, pid } = await stopBackendAndWait();
+        if (!stopped) {
+          try {
+            dialog.showMessageBox({
+              type: "warning",
+              title: "TrustNode service did not stop",
+              message: `The TrustNode service (process ${pid}) did not stop, so a new one was not started.`,
+              detail: "Starting a second service while the first one still holds the database makes both hang. "
+                + "Wait a minute and try again, or end trustnode-service.exe in Task Manager.",
+            });
+          } catch (_) {}
+          return;
+        }
         startBackend();
       }
     },
@@ -2141,9 +2355,12 @@ async function bootSequence() {
   try { createTray(); } catch (err) { bootLog(`early tray failed: ${err && err.message || err}`); }
   startHeadlessWatchdog();
   updateSplashStatus("Starting service…");
+  await ensureNoStaleBackend();
+  if (bootPhase === "aborted") return;
   await startBackend();
   updateSplashStatus("Service started. Waiting for health…");
-  startBackendSupervisor();
+  // The supervisor starts once boot is over: during boot this sequence owns
+  // restarts, and two owners started two backends (2026-12-05).
 
   // Operator 2026-06-25 (simplification): the splash has ONE job —
   // wait until the backend is alive (i.e. /api/health returns 200).
@@ -2190,8 +2407,7 @@ async function bootSequence() {
       const now = Date.now();
       if (now - lastStatusAt >= 2000) {
         lastStatusAt = now;
-        const elapsedS = Math.round((now - startedAt) / 1000);
-        updateSplashStatus(`Starting service… ${elapsedS}s (waiting for the backend to answer)`);
+        updateSplashStatus(`${describeBootState()}… ${formatElapsed(now - (backendSpawnAtMs || startedAt))}`);
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -2202,26 +2418,86 @@ async function bootSequence() {
     return false;
   };
 
-  let backendAlive = await waitForHealth(Date.now() + BOOT_HEALTH_BUDGET_MS);
-  while (!backendAlive) {
-    updateSplashStatus("Backend service did not respond");
-    const reason = (ownsBackendProcess && backendExited)
-      ? `The backend process exited (code ${backendExitCode ?? "unknown"}) before it became ready. See backend.log for the error.`
-      : `Backend service did not respond within ${Math.round(BOOT_HEALTH_BUDGET_MS / 1000)} seconds. The service may have failed to start.`;
+  const showSplashChoice = (lines, primaryLabel, secondaryLabel, tone) => {
     try {
       splashWindow && splashWindow.webContents && splashWindow.webContents.send("splash:failures", {
-        failures: [reason],
+        failures: lines, primaryLabel, secondaryLabel, tone,
       });
     } catch (_) {}
-    const action = await new Promise((res) => { splashResolver = res; });
+  };
+  const waitForSplashChoice = () => new Promise((res) => { splashResolver = res; });
+
+  // 2026-12-06, customer edge: a backend that is still RUNNING is starting, not
+  // failing. On a 72 GB store the database open took 2.5 to 9 minutes; at 120 s
+  // the splash said "did not respond ... may have failed to start" and offered
+  // Retry, which killed the backend mid-open so the next one had to start over.
+  // Now: running -> say what it is doing and offer to keep waiting or open the
+  // app; only a process that has actually ENDED is reported as a failure.
+  let backendAlive = await waitForHealth(Date.now() + BOOT_HEALTH_BUDGET_MS);
+  while (!backendAlive) {
+    if (bootPhase === "aborted") return;
+    const processRunning = Boolean(backendProc) && ownsBackendProcess && !backendExited;
+    if (processRunning) {
+      const phase = describeBootState();
+      const took = formatElapsed(Date.now() - (backendSpawnAtMs || Date.now()));
+      logBackend(`Backend still starting after ${took} (${backendBootState || "no state line yet"}); asking the operator`);
+      updateSplashStatus(`${phase}… ${took}`);
+      showSplashChoice([
+        `TrustNode is still starting: ${phase.toLowerCase()} (${took}).`,
+        "On a large database this can take several minutes, especially after the computer was "
+          + "switched off without closing TrustNode. Nothing is wrong and no data is lost.",
+      ], "Keep waiting", "Open the app now", "info");
+      // Keep watching while the question is on screen: an operator who has
+      // walked away must not come back to a prompt in front of a backend that
+      // has been ready for minutes.
+      const watch = { cancelled: false };
+      const watchStartedAt = Date.now();
+      const healthOrExit = (async () => {
+        while (!watch.cancelled) {
+          if (ownsBackendProcess && backendExited) return "exited";
+          if (await checkBackendHealth(currentBackendHost, currentBackendPort, 1500)) return "healthy";
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        return null;
+      })();
+      const action = await Promise.race([waitForSplashChoice(), healthOrExit]);
+      watch.cancelled = true;
+      splashResolver = null;
+      showSplashChoice([]);
+      if (action === "healthy") {
+        const sinceSpawn = backendSpawnAtMs ? (Date.now() - backendSpawnAtMs) : null;
+        logBackend(
+          `Backend health OK after ${Date.now() - watchStartedAt} ms of polling` +
+          (sinceSpawn !== null ? ` (${sinceSpawn} ms since spawn)` : "") + " [wait]"
+        );
+        backendAlive = true;
+        break;
+      }
+      if (action === "exited") continue;
+      if (action === "skip") break;
+      backendAlive = await waitForHealth(Date.now() + BOOT_HEALTH_BUDGET_MS, "wait");
+      continue;
+    }
+    updateSplashStatus("The TrustNode service stopped");
+    const reason = backendExited
+      ? `The TrustNode service stopped (exit code ${backendExitCode ?? "unknown"}) before it was ready.`
+      : "The TrustNode service is not running.";
+    showSplashChoice([
+      reason,
+      `Details: ${path.join(app.getPath("userData"), "backend.log")}`,
+    ], "Try again", "Open the app anyway", "error");
+    const action = await waitForSplashChoice();
     if (action === "skip") break;
-    updateSplashStatus("Restarting backend service…");
-    try { stopBackend(); } catch (_) {}
+    showSplashChoice([]);
+    updateSplashStatus("Restarting the TrustNode service…");
+    await stopBackendAndWait();
     await new Promise((r) => setTimeout(r, 1000));
     try { await startBackend(); } catch (_) {}
-    updateSplashStatus("Waiting for backend…");
+    updateSplashStatus("Waiting for the service…");
     backendAlive = await waitForHealth(Date.now() + BOOT_HEALTH_BUDGET_MS, "retry");
   }
+  if (bootPhase === "aborted") return;
+  startBackendSupervisor();
 
   // Boot probe: check every configured device + DB reaches its
   // endpoint. ONE call to /api/boot-probe. Three outcomes only:

@@ -126,6 +126,15 @@ SOURCE_CHECKS = [
     ("chart interpolation + range", "test_chart_options.py"),
     # 2026-08-31: start-up paid for a 17 s historian scan and a 1.66 GB WAL.
     ("start-up cost", "test_boot_startup_cost.py"),
+    # 2026-12-06, customer edge: a backend stuck opening a 72 GB store outlived
+    # the app that started it, held the database, and no later start got past
+    # it. The watch must be armed before the store is opened.
+    ("no orphan while opening the store", "test_parent_watch_before_store_open.py"),
+    # 2026-12-06, same incident, desktop side: a still-starting backend was
+    # reported as failed at 120 s, Retry killed it mid-open, and the crash path
+    # and the supervisor each started another one. Drives the BUILT shell with
+    # a fake backend, so it needs desktop/dist and no TrustNode running.
+    ("desktop start-up scenarios", "test_desktop_boot_scenarios.py"),
     # 2026-08-31: a placeholder "default" tenant matched every legacy scope,
     # so another customer's gateway was served as the operator's own.
     ("scope never crosses customers", "test_scope_no_cross_customer.py"),

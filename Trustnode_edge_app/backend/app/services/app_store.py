@@ -104,8 +104,46 @@ def _store_is_writable(db_path: str) -> bool:
             return True
         except OSError:
             return False
+    # 2026-12-06, customer edge: this probe is the FIRST open of the store, and
+    # on a 72 GB store it took 13 s to 9 min on some starts and under 1 s on
+    # others, with nothing saying which part. Time each part (open, write lock,
+    # page write, close) and the WAL left behind, and print them when slow, so
+    # the next slow start names its own cause. Measurement only.
+    t0 = time.monotonic()
+    marks = []
+    try:
+        wal_mb = os.path.getsize(db_path + "-wal") / 1048576.0
+    except OSError:
+        wal_mb = 0.0
+
+    def _mark(label: str) -> None:
+        marks.append((label, time.monotonic()))
+
+    def _report(outcome: str) -> None:
+        total = time.monotonic() - t0
+        if total < 1.0:
+            return
+        parts, prev = [], t0
+        for label, at in marks:
+            parts.append("%s %.1fs" % (label, at - prev))
+            prev = at
+        try:
+            size_gb = os.path.getsize(db_path) / 1073741824.0
+        except OSError:
+            size_gb = 0.0
+        try:
+            print("[trustnode][boot] app_store: first open of the store took %.1fs (%s) - "
+                  "%s; store %.1f GB, WAL at open %.1f MB"
+                  % (total, ", ".join(parts) or "no step finished", outcome, size_gb, wal_mb),
+                  flush=True)
+        except Exception:
+            pass
+
+    step = "open"
     try:
         con = sqlite3.connect(db_path, timeout=5.0)
+        _mark("open")
+        step = "write lock"
         try:
             # 2026-10-30: BEGIN IMMEDIATE alone was NOT the honest question.
             # Measured on %ProgramData%\TrustNode\edge under the installer's
@@ -123,12 +161,22 @@ def _store_is_writable(db_path: str) -> bool:
             # The ROLLBACK is what keeps it honest in the other direction:
             # nothing is left behind on a database that IS writable.
             con.execute("BEGIN IMMEDIATE")
+            _mark("write lock")
+            step = "page write"
             con.execute("CREATE TABLE IF NOT EXISTS _tn_write_probe(x)")
             con.execute("ROLLBACK")
-            return True
+            _mark("page write")
+            step = "close"
+        except Exception:
+            _mark(step + " (failed)")
+            raise
         finally:
             con.close()
-    except Exception:
+            _mark("close")
+        _report("writable")
+        return True
+    except Exception as exc:
+        _report("NOT writable, stopped at %s: %s" % (step, exc))
         return False
 
 

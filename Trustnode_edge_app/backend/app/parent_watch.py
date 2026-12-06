@@ -88,8 +88,18 @@ def _watch_poll(ppid: int) -> None:
             _exit_now(f"parent process {ppid} no longer exists")
 
 
+_armed = False
+
+
 def start_from_env() -> bool:
-    """Arm the watch when TRUSTNODE_PARENT_PID is set. Returns True if armed."""
+    """Arm the watch when TRUSTNODE_PARENT_PID is set. Returns True if armed.
+
+    Called first thing in app/__main__.main() and again from the startup event;
+    only the first call arms it.
+    """
+    global _armed
+    if _armed:
+        return True
     raw = str(os.environ.get("TRUSTNODE_PARENT_PID", "") or "").strip()
     if not raw:
         return False
@@ -106,5 +116,6 @@ def start_from_env() -> bool:
         _watch_poll(ppid)
 
     threading.Thread(target=_run, name="trustnode-parent-watch", daemon=True).start()
+    _armed = True
     print(f"[trustnode][boot] parent-watch armed on pid {ppid} (backend exits with the desktop app)", flush=True)
     return True

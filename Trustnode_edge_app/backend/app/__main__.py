@@ -133,6 +133,17 @@ def main() -> None:
         sys.exit(_smoke())
     if "--boot-probe" in sys.argv:
         sys.exit(_boot_probe())
+    # 2026-12-06, customer edge: exit with the desktop app from the FIRST
+    # moment, not only once the app has loaded. It used to be armed in the
+    # startup event - after the database open - so a backend stuck opening a
+    # 72 GB store outlived the app that started it, held the file, and every
+    # later start waited behind it ("I cannot restart the software any more").
+    try:
+        from app import parent_watch as _parent_watch
+        _parent_watch.start_from_env()
+    except Exception as _pw_exc:  # noqa: BLE001
+        print(f"[trustnode][boot] WARN: parent-watch not armed early: {_pw_exc!r}", flush=True)
+
     # Settings are imported lazily so the self-test modes above can shape the
     # environment (data dir, host/port) BEFORE anything reads it.
     from app.config import settings

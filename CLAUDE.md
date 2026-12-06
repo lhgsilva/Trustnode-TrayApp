@@ -649,3 +649,37 @@ not yet: keep configuration in a separate small file from the history
 structural change worth planning; a time-series DB, a message bus or more
 processes are not.
 
+
+## 13. A slow start is not a failed start — 2026-12-06
+
+A customer edge (72 GB store, 13.5 GB telemetry, no retention policy) could
+not be restarted. Opening the database took 13 s to 9 min on some starts;
+the splash called that "did not respond ... may have failed" at 120 s, Retry
+killed the backend mid-open, the crash path AND the 10 s supervisor each
+started another one, and closing the splash left one running that nobody
+watched. The parent-watch was armed only after the database open, so a
+backend stuck in it outlived its app and held the file for every later start.
+
+- **A running backend is starting, not failing.** Only a process that has
+  ENDED is reported as a failure. While it runs, the splash says what it is
+  doing and offers Keep waiting / Open the app now, and carries on by itself
+  when it answers.
+- **One owner for restarts, one start at a time.** During boot the splash
+  owns restarts (no crash-respawn, no supervisor); `startBackend()` is
+  single-flight and refuses once the app is closing. A child we stopped on
+  purpose is never treated as a crash.
+- **Stop means stopped.** Retry and Restart Backend wait for the old
+  process to exit before starting the new one, and say so if it will not.
+- **Arm the parent-watch first** (`app/__main__.py`), before any store opens.
+- **A sweep that fails says so.** A leftover service that cannot be ended
+  (started as administrator) is named to the operator, not silently skipped.
+- Guards: `test_parent_watch_before_store_open.py`,
+  `test_desktop_boot_scenarios.py` (drives the BUILT shell with a fake
+  backend; needs no TrustNode running). Both are gate source checks.
+
+Still open: WHY the first open is slow is not proven. The open is now timed
+part by part (`first open of the store took ...` in backend.log). And without
+a retention policy NOTHING is ever deleted - not history, logs, report
+records or the telemetry file - and the low-disk emergency prune does not
+run either. A deleted row frees pages; the file only shrinks by compaction,
+which needs ~1.2x the file size free.
