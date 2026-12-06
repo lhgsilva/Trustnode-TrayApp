@@ -101,8 +101,8 @@ globalThis.__hole = false;
 const inHole = (t) => globalThis.__hole && t >= HOLE[0] && t < HOLE[1];
 const valueAt = (tag, t) => tag === "Run" ? (t >= RUN_START ? 1 : 0) : (tag === "Flow" ? 10 : tag === "Temp" ? 20 : 30) + (t / 1000 % 60);
 const calls = [];
-const fetchWidgetRows = async ({ fromUtc, toUtc, limit, tag, bucketSeconds, dataFilter }) => {
-  calls.push({ tag, fromUtc, toUtc, limit, bucketSeconds, dataFilter });
+const fetchWidgetRows = async ({ fromUtc, toUtc, limit, tag, bucketSeconds, dataFilter, bucketAgg }) => {
+  calls.push({ tag, fromUtc, toUtc, limit, bucketSeconds, dataFilter, bucketAgg });
   await sleep(30);
   const a = Date.parse(fromUtc) || NOW - 8 * 3600 * 1000;   // the store holds 8 h of 0.5 s data
   const b = Math.min(Date.parse(toUtc) || Date.now(), Date.now());   // the store serves rows up to now, like the backend
@@ -323,6 +323,18 @@ console.log("\n[the data filter: other tags' values at the same time]");
   const w = await show("line_chart", { readings_count: 100, data_filter: { logic: "all", conditions: [{ tag_name: "Run", operator: "eq", value1: 0 }] } }, false, 1500);
   const s2 = w.snap(); w.root.unmount(); w.el.remove();
   check("  and Run = 0 keeps only the rows before the run (the two filters are disjoint)", s2.pts.length > 0 && s2.pts.every((t) => t < RUN_START + 1), `${s2.pts.length} pts`);
+}
+
+// ---------------------------------------------------------------- 1f. saved "Time grouping" keeps its aggregation
+{
+  // 2026-11-17, a customer's dashboards after the update: a chart saved as
+  // "Time grouping 1 min" + "Result aggregation: Maximum" was drawn as averages.
+  calls.length = 0;
+  const v = await show("line_chart", { query_time_filter_preset: "1h", query_group_interval: "1m", query_result_aggregation: "max" }, false, 1500);
+  v.root.unmount(); v.el.remove();
+  const req = calls.find((c) => c.tag === "Flow") || {};
+  check("a saved 'Time grouping 1 min / Maximum' is fetched as 1 min buckets of the MAXIMUM",
+    Number(req.bucketSeconds) === 60 && String(req.bucketAgg) === "max", JSON.stringify(req));
 }
 
 // ---------------------------------------------------------------- 1e. tick labels are cheap

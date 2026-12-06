@@ -122,12 +122,12 @@ const check = (name, ok, detail = "") => {
   if (!ok) fails += 1;
 };
 const tsOf = (row) => row.tsMs ?? Date.parse(String(row.ts || ""));
-async function render(extra, settle = 1500) {
+async function render(extra, settle = 1500, type = "line_chart") {
   const root = createRoot(document.getElementById("root"));
   globalThis.__rec = [];
   calls.length = 0;
   root.render(React.createElement(DashboardWidgetCard, {
-    widget: widgetFor(extra), dataLogView: live, tagRows: [], tagRowsByGateway: { gw1: [] },
+    widget: Object.assign(widgetFor(extra), { type }), dataLogView: live, tagRows: [], tagRowsByGateway: { gw1: [] },
     gatewayIntervalsById: { gw1: 500 }, fetchWidgetRows, formatTagForDisplay: (t) => t,
   }));
   await sleep(settle);
@@ -211,6 +211,11 @@ for (const tz of ["UTC", "America/Sao_Paulo"]) {
   const n1m = Object.values(t1m.per).map((v) => v.n);
   check("  'Aggregate every 1 min' keeps the trigger chart: axis from the run's start, one point per minute",
     Array.isArray(t1m.x) && near(t1m.x[0], RUN_START, 20e3) && n1m.length === 3 && n1m.every((n) => n >= 11 && n <= 15), JSON.stringify({ x: t1m.x, n: n1m }));
+  // 2026-11-17, from a customer's dashboard after an update: a stacked trend
+  // with extra series and no preset was blank (counted as a live chart).
+  const stk = await render({}, 2000, "stacked_trend");
+  check("a stacked trend with extra series and no preset draws every series",
+    stk.keys.length === 3 && Object.values(stk.per).every((v) => v.n > 10), JSON.stringify({ keys: stk.keys, per: stk.per }));
   const roll = await render({});
   check("rolling (no window) is unchanged: last readings, axis follows the data",
     roll.keys.length === 3 && JSON.stringify(roll.x) === JSON.stringify(["dataMin", "dataMax"]), JSON.stringify(roll.x));

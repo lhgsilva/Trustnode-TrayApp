@@ -913,6 +913,14 @@ export function chartAggregationConfig(type, config) {
   if (g === "none" || !(g in BUCKET_INTERVAL_SECONDS) || (b !== "none" && b !== "")) return c;
   if (typeof c === "object" && _aggCfgCache.has(c)) return _aggCfgCache.get(c);
   const out = { ...c, bucket_interval: g, query_group_interval: "none" };
+  // 2026-11-17: the saved "Result aggregation" goes with it - a chart saved
+  // as "Time grouping 1 min, Maximum" was drawn as the AVERAGE after the
+  // update (bucket_aggregation defaults to avg).
+  if (!c.bucket_aggregation) {
+    const r = String(c.query_result_aggregation || "").toLowerCase();
+    const m = { avg: "avg", average: "avg", mean: "avg", min: "min", max: "max", last: "last", latest: "last" }[r];
+    if (m) out.bucket_aggregation = m;
+  }
   try { _aggCfgCache.set(c, out); } catch (_) { /* frozen */ }
   return out;
 }
@@ -3601,7 +3609,12 @@ function DashboardWidgetCardImpl({
   // 2026-11-16, measured: under a rolling / trigger chart (LiveTagChart draws
   // it) the card still rebuilt the windowed chart's rows on every live tick -
   // work nobody saw. Same rule as the render branch below.
-  const usesLiveChart = TREND_WINDOW_TYPES.includes(widgetType) && !historicalMode
+  // 2026-11-17, reported at a customer after an update: a STACKED TREND with
+  // extra series and no time preset drew nothing. It was counted as a live
+  // chart, so its extra series were never fetched - but a stacked trend
+  // never renders the live chart (only line / area / bar do). Measured by
+  // rendering the saved widgets with the old and the new code side by side.
+  const usesLiveChart = TREND_WINDOW_TYPES.includes(widgetType) && widgetType !== "stacked_trend" && !historicalMode
     && ((String(cfg?.window_mode || "count") === "trigger" && !!String(cfg?.window_tag_name || "").trim())
       || (cfgTimePreset === "none" && !cfgTimeFrom.trim() && !cfgTimeTo.trim()))
     && !(Array.isArray(cfg?.series_extra) && cfg.series_extra.some((s) => String(s?.chart_type || "").toLowerCase() === "limit"))
