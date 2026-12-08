@@ -568,7 +568,7 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
         return TagDiscoveryResult(
             ok=False,
             tags=[],
-            message=f"AB discovery requires pycomm3 library (not installed): {exc}",
+            message=f"Allen-Bradley discovery driver is not installed: {exc}",
         )
 
     ip = (payload.plc_ip or "").strip()
@@ -577,9 +577,12 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
 
     max_tags = max(10, min(int(payload.max_tags or 2000), 10000))
     # Common path fallback for AB controllers if slot is not provided.
+    # 2026-12-08: and slots 2-6 after that - a customer's CPU was not in
+    # slot 0 or 1, and the search answered "no browseable tags" from the
+    # communication module that was. A route without tags moves on.
     paths = [ip]
     if "/" not in ip:
-        paths.append(f"{ip}/1")
+        paths.extend(f"{ip}/{slot}" for slot in range(1, 7))
 
     last_err = ""
     for path in paths:
@@ -810,11 +813,11 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
                             break
 
                 if not candidates:
-                    return TagDiscoveryResult(
-                        ok=False,
-                        tags=[],
-                        message=f"No browseable AB tags found at {path}. Check External Access and controller browse permissions.",
-                    )
+                    # Not this slot: try the next route before giving up.
+                    last_err = (f"No browseable AB tags found at {path}. Check External Access and "
+                                f"controller browse permissions, or put the controller's slot in the "
+                                f"address (for example {ip.split('/', 1)[0]}/2).")
+                    continue
 
                 # Probe-read every candidate so only tags that the PLC
                 # actually accepts are offered. Program-scoped names are

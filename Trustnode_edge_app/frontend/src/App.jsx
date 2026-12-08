@@ -23313,6 +23313,14 @@ const getGatewayHealth = (gateway) => {
                 (device offline, cable unplugged, or network change). Collection will
                 <strong> resume automatically</strong> the moment the PLC is back online — no action needed.
                 Check the PLC power/network if this persists.
+                {offline.some((rt) => /no controller with tags|no controller-scoped tags|link address/i.test(String(rt.last_error || ""))) ? (
+                  <>
+                    {" "}<strong>The device at this address answers, but there is no controller with tags in that
+                    slot</strong> — the CPU is probably in another slot of the chassis. The gateway probes
+                    slots 2–6 by itself; to pin it, put the slot in the address (for example
+                    <code> 192.168.0.1/2</code>).
+                  </>
+                ) : null}
               </div>
             );
           })()}

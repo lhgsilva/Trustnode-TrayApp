@@ -1438,7 +1438,12 @@ def get_logs(request: Request, limit: int = 2000, edge_id: str = "") -> dict:
 
 @router.get("/inspector")
 def get_inspector(preview_limit: int = 10) -> dict:
-    return {"ok": True, "tenant_id": get_current_tenant(), "inspector": app_store.get_inspector_snapshot(preview_limit=preview_limit)}
+    snap = app_store.get_inspector_snapshot(preview_limit=preview_limit)
+    if isinstance(snap, dict) and snap.get("measuring"):
+        # Nothing measured yet (the first walk after boot is still running):
+        # the page keeps what it has rather than drawing an empty overview.
+        return {"ok": True, "tenant_id": get_current_tenant(), "measuring": True}
+    return {"ok": True, "tenant_id": get_current_tenant(), "inspector": snap}
 
 
 @router.get("/tenant/context")
@@ -1641,6 +1646,9 @@ def get_sync_status() -> dict:
         v1_summary = {}
     out = {
         "ok": True,
+        # True while the first store walk after boot is still running: the
+        # backlog figures below are then placeholders, not measurements.
+        "measuring": bool(snap.get("measuring")),
         "config_pending": int(outbox.get("pending") or 0),
         "config_failed": int(outbox.get("failed") or 0),
         "config_sent_total": int(outbox.get("sent") or 0),

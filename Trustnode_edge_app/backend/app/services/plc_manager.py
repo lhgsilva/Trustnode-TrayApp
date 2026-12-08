@@ -3,6 +3,7 @@ from app.services import historian_filter as _hf
 import json
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,29 @@ _GW_LOG = logging.getLogger("trustnode.gateway")
 #: controller that is down is asked twice a minute, not once a second with a
 #: full symbol-table upload each time (customer backend.log, 2026-12-07).
 _AB_BACKOFF_S = (0.0, 2.0, 5.0, 15.0, 30.0)
+
+
+def _ab_slot_probe_wanted(route_errors: List[str]) -> bool:
+    """True when the default routes failed the way a wrong SLOT fails: the
+    device answered (so it is not unreachable) but held no controller tags,
+    or the backplane said the slot is empty / not routable."""
+    text = " | ".join(route_errors).lower()
+    if "no controller-scoped tags" in text:
+        return True
+    # Routing statuses only. The bare "Connection failure" prefix also heads
+    # "Unconnected request timed out" from a busy controller that IS in slot
+    # 0 - probing other slots on that would be a wrong diagnosis.
+    return any(k in text for k in ("link address", "path destination unknown", "port not available",
+                                   "invalid segment"))
+
+
+_AB_LIBRARY_NAMES = re.compile(r"pycomm3|pylogix|LogixDriver", re.IGNORECASE)
+
+
+def _ab_public_error(text: str) -> str:
+    """A fault as the operator should read it: what the device said, not
+    which library said it. The library names stay in the backend log."""
+    return _AB_LIBRARY_NAMES.sub("driver", str(text or ""))
 
 
 def _ab_controller_spelling(name: str, tag_table: dict, lower_cache: dict):
@@ -344,6 +368,20 @@ class GatewayWorker:
         self._ab_fail_count = 0
         self._ab_backoff_until = 0.0
         self._ab_last_error = ""
+        # 2026-12-08, from a customer log: the first driver failed to connect
+        # on both default routes every cycle, the second read all 54 tags,
+        # and because the cycle succeeded nothing remembered that - two
+        # failed connects and about a second of read time per cycle, forever.
+        # The driver that read last cycle is tried first; the other is the
+        # fallback. Whichever reads becomes the preference.
+        self._ab_driver_pref = "pycomm3"
+        # Both drivers failing the default routes the way a WRONG SLOT fails
+        # (the device answers, the backplane has no controller there) starts
+        # one probe of slots 2-6, one slot per attempt. The slot that answers
+        # becomes the preferred route; when none does, the operator is told to
+        # put the slot in the address.
+        self._ab_probe_slots: list[int] = []
+        self._ab_probe_exhausted = False
         # One-shot flag so we log boot->first-row latency exactly once.
         self._first_row_logged = False
         # Wall-clock cap on a single read cycle. Above a healthy ~0.15s cycle,
@@ -502,6 +540,8 @@ class GatewayWorker:
         self._ab_fail_count = 0
         self._ab_backoff_until = 0.0
         self._ab_last_error = ""
+        self._ab_probe_slots = []
+        self._ab_probe_exhausted = False
         self._startup_started_monotonic = time.monotonic()
         # Prime the liveness counter so the supervisor doesn't flag a
         # freshly-started worker as stalled before its first cycle
@@ -1358,9 +1398,7 @@ class GatewayWorker:
         tags = self._get_read_tags()
         if not tags:
             raise RuntimeError("Allen-Bradley read failed: no tags configured.")
-        candidate_paths = [ip] if "/" in ip else [ip, f"{ip}/1"]
-        if self._ab_preferred_path:
-            candidate_paths = [self._ab_preferred_path] + [p for p in candidate_paths if p != self._ab_preferred_path]
+        base_ip = ip.split("/", 1)[0]
 
         # After consecutive failures the next connect waits. A skipped cycle
         # still says what failed and when the next attempt is.
@@ -1368,32 +1406,80 @@ class GatewayWorker:
         if remaining > 0 and self._ab_last_error:
             raise RuntimeError(f"{self._ab_last_error} (next attempt in {int(remaining + 0.999)}s)")
 
-        # Primary: pycomm3 LogixDriver (ControlLogix/CompactLogix family).
-        try:
-            out = self._read_from_allen_bradley_pycomm3(candidate_paths, tags)
-        except Exception as pycomm3_exc:
-            # Fallback: pylogix works with some AB targets where pycomm3 fails
-            # during PLC-info handshake ("Failed to get PLC info").
+        probing_slot: int | None = None
+        if self._ab_probe_slots and "/" not in ip:
+            # One slot per attempt: a probe of five slots on two drivers in
+            # one cycle would overrun the read budget.
+            probing_slot = self._ab_probe_slots[0]
+            candidate_paths = [f"{base_ip}/{probing_slot}"]
+        else:
+            candidate_paths = [ip] if "/" in ip else [ip, f"{ip}/1"]
+            if self._ab_preferred_path:
+                candidate_paths = [self._ab_preferred_path] + [p for p in candidate_paths if p != self._ab_preferred_path]
+
+        # The driver that read last cycle goes first; the other is the
+        # fallback for this cycle. Which library each one is stays in the
+        # backend log - the operator sees the fault, not the library.
+        drivers = [("pycomm3", self._read_from_allen_bradley_pycomm3),
+                   ("pylogix", self._read_from_allen_bradley_pylogix)]
+        if self._ab_driver_pref == "pylogix":
+            drivers.reverse()
+        errors: list[str] = []
+        for name, read_fn in drivers:
             try:
-                out = self._read_from_allen_bradley_pylogix(candidate_paths, tags)
-            except Exception as pylogix_exc:
-                self._ab_fail_count += 1
-                delay = _AB_BACKOFF_S[min(self._ab_fail_count, len(_AB_BACKOFF_S)) - 1]
-                self._ab_backoff_until = time.monotonic() + delay
+                out = read_fn(candidate_paths, tags)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(_ab_public_error(str(exc)))
+                continue
+            if name != self._ab_driver_pref:
+                _GW_LOG.info("ab-driver gateway=%s reading with %s (the other failed: %s)",
+                             self.gateway_id, name, " | ".join(errors)[:300] or "-")
+                self._ab_driver_pref = name
+            if probing_slot is not None:
+                _GW_LOG.info("ab-slot gateway=%s controller found at %s", self.gateway_id, candidate_paths[0])
+                self._ab_preferred_path = candidate_paths[0]
+                self._ab_probe_slots = []
+            self._ab_fail_count = 0
+            self._ab_backoff_until = 0.0
+            self._ab_last_error = ""
+            return out
+
+        # Both drivers failed this attempt.
+        self._ab_fail_count += 1
+        detail = " | ".join(errors)
+        if probing_slot is not None:
+            self._ab_probe_slots = self._ab_probe_slots[1:]
+            delay = 2.0
+            if self._ab_probe_slots:
                 self._ab_last_error = (
-                    f"Allen-Bradley read failed. pycomm3='{pycomm3_exc}'; pylogix='{pylogix_exc}'"
+                    f"Allen-Bradley: the device at {base_ip} answers, but no controller with tags "
+                    f"was found in slot {probing_slot}; trying slot {self._ab_probe_slots[0]} next. {detail}"
                 )
-                raise RuntimeError(self._ab_last_error) from pylogix_exc
-        self._ab_fail_count = 0
-        self._ab_backoff_until = 0.0
-        self._ab_last_error = ""
-        return out
+            else:
+                self._ab_probe_exhausted = True
+                self._ab_last_error = (
+                    f"Allen-Bradley: the device at {base_ip} answers, but no controller with tags "
+                    f"was found in slots 0-6. Put the controller's slot in the address "
+                    f"(for example {base_ip}/2) or check the chassis. {detail}"
+                )
+        elif "/" not in ip and not self._ab_probe_exhausted and _ab_slot_probe_wanted(errors):
+            self._ab_probe_slots = [2, 3, 4, 5, 6]
+            delay = 2.0
+            self._ab_last_error = (
+                f"Allen-Bradley: the device at {base_ip} answers, but no controller with tags "
+                f"was found in slot 0 or 1; trying slot 2 next. {detail}"
+            )
+        else:
+            delay = _AB_BACKOFF_S[min(self._ab_fail_count, len(_AB_BACKOFF_S)) - 1]
+            self._ab_last_error = f"Allen-Bradley read failed. {detail}"
+        self._ab_backoff_until = time.monotonic() + delay
+        raise RuntimeError(self._ab_last_error)
 
     def _read_from_allen_bradley_pycomm3(self, candidate_paths: List[str], tags: List[str]) -> List[GatewayReading]:
         try:
             from pycomm3 import LogixDriver  # type: ignore
         except Exception as exc:
-            raise RuntimeError(f"pycomm3 unavailable: {exc}") from exc
+            raise RuntimeError(f"Allen-Bradley driver unavailable: {exc}") from exc
 
         per_route_errors: list[str] = []
 
@@ -1602,7 +1688,7 @@ class GatewayWorker:
         try:
             from pylogix import PLC  # type: ignore
         except Exception as exc:
-            raise RuntimeError(f"pylogix unavailable: {exc}") from exc
+            raise RuntimeError(f"Allen-Bradley fallback driver unavailable: {exc}") from exc
 
         # Every slot's error, not the last one's: the customer's log showed
         # slot 1's "Link address not available" and hid what slot 0 said.

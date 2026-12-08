@@ -60,8 +60,10 @@ class FakeLogix:
         self.info = {}
         FakeLogix.instances.append(self)
 
+    ok_paths: set = set()   # routes that open even while open_error is set (the slot the CPU is in)
+
     def open(self):
-        if FakeLogix.open_error is not None:
+        if FakeLogix.open_error is not None and self.path not in FakeLogix.ok_paths:
             raise FakeLogix.open_error
         self.tags = dict(FakeLogix.tags_table)
         self.info = dict(FakeLogix.info_table)
@@ -87,12 +89,33 @@ class FakePylogix:
         pass
 
 
-def reset_fakes(tags=None, info=None, open_error=None):
+class FakePylogixOK:
+    """pylogix.PLC that reads every tag."""
+    read_calls: list = []
+
+    def __init__(self):
+        self.IPAddress = ""
+        self.ProcessorSlot = 0
+
+    def Read(self, tags):
+        FakePylogixOK.read_calls.append(list(tags))
+        return [SimpleNamespace(TagName=t, Value=2.5, Status="Success", Type="REAL") for t in tags]
+
+    def Close(self):
+        pass
+
+
+def reset_fakes(tags=None, info=None, open_error=None, ok_paths=None):
     FakeLogix.instances = []
     FakeLogix.read_calls = []
     FakeLogix.tags_table = dict(tags or {})
     FakeLogix.info_table = dict(info or {})
     FakeLogix.open_error = open_error
+    FakeLogix.ok_paths = set(ok_paths or ())
+    FakePylogixOK.read_calls = []
+
+
+WRONG_SLOT = ConnectionError("Connection failure (see extended status) - Link address not available  (01, 312)")
 
 
 _pycomm3 = types.ModuleType("pycomm3")
@@ -212,13 +235,85 @@ def main() -> int:
     check("  and pycomm3's connect error", err is not None and "10061" in err, err)
     sys.modules["pylogix"] = None  # type: ignore[assignment]
 
-    # ------------------------------------------------ 4: backoff
-    print("\nthe controller refuses every connection for a minute")
     real_time = plc_manager.time
     clock = {"now": 1000.0}
     fake_time = types.SimpleNamespace(**{k: getattr(real_time, k) for k in dir(real_time) if not k.startswith("__")})
     fake_time.monotonic = lambda: clock["now"]
     plc_manager.time = fake_time
+
+    # ------------------------------------------------ 7: the CPU is in slot 2
+    print("\nthe controller is in slot 2, not slot 0 or 1 (2026-12-08 customer log)")
+    sys.modules["pylogix"] = _pl                       # pylogix fails on every slot too
+    try:
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=WRONG_SLOT, ok_paths={"192.168.0.1/2"})
+        captured.truncate(0); captured.seek(0)
+        w = make_worker(["Trustnode.Status"])
+        errors, first_ok = [], None
+        for second in range(12):
+            clock["now"] = 1000.0 + second
+            readings, err = read_or_error(w)
+            if err:
+                errors.append(err)
+            elif first_ok is None:
+                first_ok = second
+        check("the first fault says the slot is wrong, in plain words",
+              errors and "no controller with tags" in errors[0] and "trying slot 2" in errors[0], errors[0][:200] if errors else "")
+        check("  and never names a library",
+              all("pycomm3" not in e.lower() and "pylogix" not in e.lower() for e in errors),
+              next((e for e in errors if "pycomm3" in e.lower() or "pylogix" in e.lower()), "")[:200])
+        check("the controller is found within a few seconds", first_ok is not None and first_ok <= 4,
+              "first good cycle at %s s; errors: %s" % (first_ok, [e[:80] for e in errors][-2:]))
+        check("  and the route is kept", w._ab_preferred_path == "192.168.0.1/2", w._ab_preferred_path)
+        check("  and said in the log", "ab-slot" in captured.getvalue() and "192.168.0.1/2" in captured.getvalue(),
+              captured.getvalue()[-200:])
+        built = len(FakeLogix.instances)
+        clock["now"] = 1020.0
+        readings, err = read_or_error(w)
+        check("later cycles read on that route with no probing",
+              err is None and len(FakeLogix.instances) == built and FakeLogix.instances[-1].path == "192.168.0.1/2",
+              err or "%d -> %d connects, last %s" % (built, len(FakeLogix.instances), FakeLogix.instances[-1].path))
+
+        print("\nno slot of the chassis holds a controller")
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=WRONG_SLOT)
+        w = make_worker(["Trustnode.Status"])
+        errors = []
+        for second in range(40):
+            clock["now"] = 1000.0 + second
+            _, err = read_or_error(w)
+            errors.append(err or "")
+        final = [e for e in errors if "slots 0-6" in e]
+        check("after slots 2-6 the operator is told to put the slot in the address",
+              final and "192.168.0.1/2" in final[0], (final or errors)[-1][:220])
+        check("  the probe is not repeated", w._ab_probe_exhausted is True and not w._ab_probe_slots)
+        check("  and the usual backoff takes over", "next attempt in" in errors[-1], errors[-1][:160])
+
+        # -------------------------------------------- 8: the other driver reads
+        print("\nthe first driver cannot connect, the second reads every tag")
+        _ok = types.ModuleType("pylogix")
+        _ok.PLC = FakePylogixOK
+        sys.modules["pylogix"] = _ok
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=WRONG_SLOT)
+        captured.truncate(0); captured.seek(0)
+        w = make_worker(["Trustnode.Status", "SimREAL[3]"])
+        clock["now"] = 2000.0
+        readings, err = read_or_error(w)
+        check("the cycle succeeds", err is None and readings and all(r.quality >= 192 for r in readings), err)
+        built = len(FakeLogix.instances)
+        check("  the failed driver's connects are logged, not shown", built > 0 and "ab-driver" in captured.getvalue(),
+              captured.getvalue()[-200:])
+        for second in range(1, 6):
+            clock["now"] = 2000.0 + second
+            readings, err = read_or_error(w)
+        check("later cycles do not pay the failed driver's connects again",
+              err is None and len(FakeLogix.instances) == built and len(FakePylogixOK.read_calls) == 6,
+              "%d -> %d connects, %d reads" % (built, len(FakeLogix.instances), len(FakePylogixOK.read_calls)))
+        check("  no fault is shown while data flows", w._ab_last_error == "" and w._ab_fail_count == 0,
+              w._ab_last_error)
+    finally:
+        sys.modules["pylogix"] = None  # type: ignore[assignment]
+
+    # ------------------------------------------------ 4: backoff
+    print("\nthe controller refuses every connection for a minute")
     try:
         reset_fakes(open_error=ConnectionError("[Errno 10061] connection refused"))
         w = make_worker(["Trustnode.Status"])

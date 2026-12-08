@@ -824,3 +824,51 @@ day's second round ran a 7-hour soak clean (cadence max 0.7 s, 12,502
 samples none stale). The customer's packaged-binary upgrade proof
 (`test_upgrade_over_existing.py`, a copy of a real workspace): boots,
 splits, loses nothing, second boot a no-op.
+
+## 15. A cycle that succeeds can still hide a fault — 2026-12-08, evening
+
+A customer backend.log: `get_plc_info failed: Link address not available
+(01, 312)` twice a second, and in between, cadence lines persisting 54 tags
+every cycle. The first driver failed to connect on both default routes, the
+second read on slot 0, the cycle SUCCEEDED, so the fail counter reset and
+nothing remembered the loser: about a second of every cycle went to failed
+connects, forever, and the only trace was the library's own ERROR line. Same
+log: `/sync/status took 5541 s` — callers that arrived before the FIRST
+inspector snapshot existed had no last answer to be handed and waited on the
+lock for the whole first walk of the store; the dashboard's trigger-window
+reads at 32–124 s were that walk saturating the disk (the query itself
+measured 0.69 s for 20,000 rows on 15M, index seek).
+
+- **The driver that read last cycle goes first; the other is the fallback.**
+  Whichever reads becomes the preference (`_ab_driver_pref`). Which library
+  each one is stays in the backend log (`ab-driver ...`) — **the operator
+  never sees a library name in a fault** (`_ab_public_error`).
+- **A wrong slot is diagnosed, not retried.** Both drivers failing the
+  default routes with a ROUTING status (link address, path destination
+  unknown, port not available, invalid segment — never the bare
+  "Connection failure" prefix, which also heads a busy controller's request
+  timeout) probes slots 2–6, one slot per attempt, keeps the slot that
+  answers as the preferred route, and otherwise says in plain words to put
+  the slot in the address (`ip/2`). Discovery tries slots 1–6 the same way.
+  The Devices banner keys on "no controller with tags".
+- **A caller never waits for the first store walk.** With no snapshot to
+  hand back it waits `INSPECTOR_WAIT_S` (2 s) and then answers
+  `measuring: true` with empty sections; `/inspector` sends no inspector
+  while measuring so the page keeps what it has; `/sync/status` carries the
+  flag so a zero backlog is not read as fact.
+- The dev app runs FROM `desktop/dist/win-unpacked`; `npm run dist` fails
+  with "Access is denied" on `chrome_100_percent.pak` while it is open.
+  Close the app before a build, and never kill an operator's app unasked.
+
+Guards: `test_ab_fault_path.py` (sections 7–8), `test_inspector_never_counts_big_tables.py`
+("the first walk after boot takes minutes"). Not proven by this build:
+100–200 tags/s per gateway on a real controller — both drivers read a tag
+list in one batched request, the gate's simulated gateways run at their
+configured rate, and a real-controller measurement is the next step.
+
+Results (gate on the running 20:13 UTC build, 150 source checks PASS, then
+10 min): delivery 194.8%, cadence p50 0.505 s / max 0.7 s, holes 0,
+historian freshness p95 0.51 s, 0 of 293 samples stale, boot health 200 at
+4.0 s, zero boot failures. The simulated controller connected on its first
+route; the new paths were exercised by the fakes in the guards, not by a
+chassis with the CPU in slot 2 — that proof waits for the customer's log.

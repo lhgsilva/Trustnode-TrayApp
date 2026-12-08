@@ -40,6 +40,9 @@ _CONN_TLS = threading.local()
 #: budget and reported as unknown when that runs out.
 INSPECTOR_EXACT_COUNT_MAX_ID = 100_000
 INSPECTOR_CACHE_TTL_S = 5.0
+#: How long a caller waits for a snapshot walk already in progress when there
+#: is no earlier answer to give, before it answers "measuring" instead.
+INSPECTOR_WAIT_S = 2.0
 INSPECTOR_COUNT_BUDGET_S = 0.5
 
 
@@ -7781,7 +7784,13 @@ class AppStore:
         if not self._inspector_lock.acquire(timeout=0.0):
             if self._inspector_cache.get("value") is not None:
                 return dict(self._inspector_cache["value"], tenant_id=self._current_tenant_id())
-            self._inspector_lock.acquire()
+            # 2026-12-08, from a customer log: before the FIRST snapshot
+            # exists there is no last answer to give, and every caller waited
+            # here for the whole first walk - /sync/status answered after
+            # 5,541 s, holding a browser socket each. A caller waits a moment
+            # for the walk in progress and then says "measuring" instead.
+            if not self._inspector_lock.acquire(timeout=INSPECTOR_WAIT_S):
+                return self._inspector_measuring()
         try:
             hit = _fresh()
             if hit is not None:
@@ -7791,6 +7800,30 @@ class AppStore:
             return dict(value)
         finally:
             self._inspector_lock.release()
+
+    def _inspector_measuring(self) -> Dict[str, Any]:
+        """The snapshot's shape with nothing measured yet. Every consumer reads
+        its sections with defaults, so a backlog shows as 0 and the Database
+        Overview keeps what it has until the first walk finishes."""
+        return {
+            "measuring": True,
+            "tenant_id": self._current_tenant_id(),
+            "db_path": self._db_path,
+            "db_exists": os.path.exists(self._db_path),
+            "db_size_bytes": 0,
+            "db_main_size_bytes": 0,
+            "db_files": [],
+            "disk_total_bytes": 0,
+            "disk_free_bytes": 0,
+            "disk_used_pct": None,
+            "table_count": 0,
+            "tables": [],
+            "config_domains_preview": [],
+            "sync_outbox_status": {},
+            "data_sync": {},
+            "cloud_target": None,
+            "sync_target": {},
+        }
 
     @staticmethod
     def _inspector_rows(conn: sqlite3.Connection, table: str) -> tuple[int | None, bool]:

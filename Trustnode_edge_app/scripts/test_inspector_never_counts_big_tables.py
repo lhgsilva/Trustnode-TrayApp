@@ -140,6 +140,32 @@ def main() -> int:
         app_store.get_inspector_snapshot(preview_limit=0)
         check("a later call measures again", opened["n"] == 1, "%d connection(s) opened" % opened["n"])
 
+        # 2026-12-08, from a customer log: /sync/status answered after 5,541 s.
+        # Before the first snapshot exists there is no last answer, and every
+        # caller waited for the whole first walk of an 80 GB store.
+        print("\nthe first walk after boot takes minutes")
+        app_store._inspector_cache = {"at": 0.0, "value": None, "lim": 0}           # noqa: SLF001
+        app_store_mod.INSPECTOR_WAIT_S = 0.5
+        slow["s"] = 3.0
+        walker = threading.Thread(target=lambda: app_store.get_inspector_snapshot(preview_limit=0))
+        walker.start()
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        early = app_store.get_inspector_snapshot(preview_limit=0)
+        took = time.monotonic() - t0
+        check("a caller arriving during it does not wait for it", took < 1.5, "%.1f s" % took)
+        check("  and is told the store is still being measured",
+              isinstance(early, dict) and early.get("measuring") is True and early.get("tables") == []
+              and isinstance(early.get("data_sync"), dict), early)
+        walker.join()
+        slow["s"] = 0.0
+        check("  the walk's answer is kept for the next caller",
+              (app_store.get_inspector_snapshot(preview_limit=0) or {}).get("measuring") is None)
+        router_src = open(os.path.join(ROOT, "backend", "app", "routers", "app_store.py"), encoding="utf-8").read()
+        i = router_src.find('@router.get("/inspector")')
+        check("the overview route sends no inspector while measuring",
+              i > 0 and 'get("measuring")' in router_src[i:i + 900], "the page would draw an empty overview")
+
         print("\nthe retention storage endpoint")
         sql_log.clear()
         from app.routers.retention import retention_storage
