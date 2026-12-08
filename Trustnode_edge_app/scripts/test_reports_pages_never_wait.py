@@ -115,9 +115,12 @@ def main() -> int:
     r = client.post("/api/reports/templates", headers=H,
                     json={"name": "T2", "description": "", "definition": {"sections": []}})
     dt = time.perf_counter() - t0
-    check("a reports write while the writer is held is refused within 16 s", dt < 16.0, "%.1fs" % dt)
-    check("  as a 503 that says the store is busy, not a 500",
-          r.status_code == 503 and "busy" in r.text.lower() and "lock-watchdog" in r.text, "status=%s %s" % (r.status_code, r.text[:160]))
+    # 2026-12-08: report templates live in trustnode_config.db; a writer
+    # holding the HISTORY file no longer gates them - the save goes through
+    # at once instead of being refused with a 503 (which was the bounded
+    # alternative to hanging). A hang or a 500 still fails here.
+    check("a template save goes through while the history writer is held",
+          r.status_code == 200 and dt < 2.0, "status=%s %.1fs %s" % (r.status_code, dt, r.text[:120]))
 
     release.set()
     time.sleep(1.0)

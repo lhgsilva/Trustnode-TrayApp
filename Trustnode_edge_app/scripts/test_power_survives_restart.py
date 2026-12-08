@@ -27,6 +27,26 @@ import io
 import json
 import os
 import sqlite3
+
+
+# 2026-12-08: the configuration tables live in trustnode_config.db beside the
+# store (config_store.config_db_path); a raw fixture must see them the way
+# the app does. Self-contained so it needs no app import.
+def _cfg_conn(path, *a, **k):
+    import os as _os
+    import sqlite3 as _sq
+    c = _sq.connect(path, *a, **k)
+    p = str(path)
+    if p.startswith("file:"):
+        p = p[5:].split("?", 1)[0]
+    folder, name = _os.path.dirname(_os.path.abspath(p)), _os.path.basename(p)
+    cfg = _os.path.join(folder, "trustnode_config.db" if name == "trustnode_app_store.db"
+                        else (name[:-3] if name.lower().endswith(".db") else name) + ".config.db")
+    try:
+        c.execute("ATTACH DATABASE ? AS cfg", (cfg,))
+    except Exception:
+        pass
+    return c
 import subprocess
 import sys
 import tempfile
@@ -79,7 +99,7 @@ CFG = {
         "registers": {"active_power_w": 30013, "voltage_l1_v": 30001},
     }],
 }
-conn = sqlite3.connect(db)
+conn = _cfg_conn(db)
 conn.execute("PRAGMA journal_mode=WAL")
 conn.execute("CREATE TABLE config_documents (domain TEXT PRIMARY KEY, payload_json TEXT, "
              "version INTEGER, updated_utc TEXT)")
@@ -148,7 +168,7 @@ if up:
           len((devs[0].get("registers") or {})) if devs else "no device")
 
     # And the STORE - the part that survives to the next boot.
-    c = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=20)
+    c = _cfg_conn("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=20)
     row = c.execute("SELECT payload_json FROM config_documents "
                     "WHERE domain='power_management_config'").fetchone()
     c.close()

@@ -39,6 +39,7 @@ import os
 import threading
 import time
 from collections import deque
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 _LOG = logging.getLogger("trustnode.engine_v2")
@@ -146,6 +147,7 @@ class ReaderV2(threading.Thread):
             self._set_state("ONLINE")
             w.latest_readings = readings
             w._last_progress_mono = time.monotonic()
+            w._last_check_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
             partial = getattr(w, "_last_partial_error", "") or ""
             w.last_error = partial or None
 

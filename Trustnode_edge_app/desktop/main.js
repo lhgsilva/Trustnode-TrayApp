@@ -1573,7 +1573,8 @@ function createSplashWindow() {
           title: "TrustNode is still starting",
           message: `TrustNode is still starting (${describeBootState().toLowerCase()}).`,
           detail: "Closing now stops TrustNode, and the next start has to do this work again. "
-            + "On a large database this can take several minutes; nothing is wrong and no data is lost.",
+            + "This can take a few minutes, especially after the computer was switched off without "
+            + "closing TrustNode; nothing is wrong and no data is lost.",
           buttons: ["Keep starting", "Close TrustNode"],
           defaultId: 0,
           cancelId: 0,
@@ -2444,8 +2445,8 @@ async function bootSequence() {
       updateSplashStatus(`${phase}… ${took}`);
       showSplashChoice([
         `TrustNode is still starting: ${phase.toLowerCase()} (${took}).`,
-        "On a large database this can take several minutes, especially after the computer was "
-          + "switched off without closing TrustNode. Nothing is wrong and no data is lost.",
+        "This can take a few minutes, especially after the computer was switched off without "
+          + "closing TrustNode. Nothing is wrong and no data is lost.",
       ], "Keep waiting", "Open the app now", "info");
       // Keep watching while the question is on screen: an operator who has
       // walked away must not come back to a prompt in front of a backend that

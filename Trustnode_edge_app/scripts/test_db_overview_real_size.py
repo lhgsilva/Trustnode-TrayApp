@@ -55,7 +55,7 @@ def main() -> int:
     files = {os.path.basename(f["path"]): int(f["size_bytes"]) for f in snap.get("db_files") or []}
     on_disk = sum(os.path.getsize(os.path.join(os.path.dirname(store), n))
                   for n in os.listdir(os.path.dirname(store))
-                  if n.startswith(("trustnode_app_store.db", "trustnode_telemetry.db")))
+                  if n.startswith(("trustnode_app_store.db", "trustnode_telemetry.db", "trustnode_config.db")))
     main_file = os.path.getsize(store)
 
     check("the telemetry file is counted",

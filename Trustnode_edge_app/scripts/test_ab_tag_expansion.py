@@ -126,6 +126,24 @@ check("  and every element is still listed", "big[199]" in big)
 capped = discover([controller_tag("big", dims=[200], udt=TN),
                    controller_tag("after", dtype="REAL")], max_tags=50)
 check("the overall limit still holds", len(capped) <= 50, len(capped))
+
+# 2026-12-08, reported: "multiple programs and routines that were available
+# before are not shown any more". The members offered for every element of an
+# array of UDTs were emitted tag by tag and spent the whole budget on the first
+# controller tags; the program tags, listed after them, never appeared.
+print("\n[a plant-sized controller: 40 UDT arrays [8] x 40 members, then 150 program tags]")
+plant = [{"tag_name": "Ctrl%02d" % i, "tag_type": "struct", "dim": 1, "dimensions": [8, 0, 0],
+          "data_type": {"name": "U", "internal_tags": {"M%02d" % m: atom("REAL") for m in range(40)}}}
+         for i in range(40)]
+plant += [{"tag_name": "Tag%02d" % j, "program_name": "Prog%d" % p, "tag_type": "atomic",
+           "data_type": "DINT", "dim": 0, "dimensions": [0, 0, 0]} for p in range(3) for j in range(50)]
+big = discover(plant, 5000)
+check("every program tag is offered", sum(1 for n in big if n.startswith("Program:")) == 150,
+      "%d of 150" % sum(1 for n in big if n.startswith("Program:")))
+check("every controller tag is offered",
+      all(("Ctrl%02d" % i) in big for i in range(40)))
+check("  and their elements", all(("Ctrl%02d[7]" % i) in big for i in range(40)))
+check("members fill the rest of the budget", len(big) == 5000 and any("]." in n for n in big), len(big))
 check("the message says when the list stopped at the limit",
       "stopped at the limit of {max_tags}" in SRC)
 

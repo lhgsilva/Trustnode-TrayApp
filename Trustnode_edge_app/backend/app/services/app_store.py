@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.tenant import get_current_tenant, normalize_tenant_id
+from app.services import config_store as _cfg_store
 
 
 #: One SQLite connection per thread, per database path.
@@ -77,6 +78,9 @@ def _thread_connection(db_path: str, *, readonly: bool = False,
     else:
         conn = sqlite3.connect(db_path, timeout=timeout)
     conn.row_factory = sqlite3.Row
+    # 2026-12-08: the configuration tables live in trustnode_config.db beside
+    # the store; every connection sees them as `cfg` (config_store).
+    _cfg_store.attach_config(conn, str(db_path))
     cache[key] = conn
     return conn
 
@@ -1417,6 +1421,14 @@ class AppStore:
             apply_pending_db_swap(base)
         except Exception as _exc:  # pragma: no cover - defensive
             print(f"[trustnode] WARN: pending db swap check failed: {_exc}", flush=True)
+        # 2026-12-08: configuration tables move to trustnode_config.db here,
+        # for the same reason - nothing has the store open yet. A store that
+        # has already been split, and a fresh one, pass through untouched; a
+        # restored backup made before the split is split again (it wins).
+        try:
+            _cfg_store.migrate_config_tables(base)
+        except Exception as _exc:  # pragma: no cover - defensive
+            print(f"[trustnode] WARN: configuration split failed: {_exc}", flush=True)
         return base
 
     def _get_backup_dir(self) -> str:
@@ -1543,8 +1555,12 @@ class AppStore:
         deadline = time.time() + float(budget_s)
         try:
             con = self._connect_readonly()
+            # 2026-12-08: the configuration tables live in the attached
+            # configuration file (report_templates above all); list both.
             tables = [str(r[0]) for r in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                "UNION ALL SELECT name FROM cfg.sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' AND name <> 'tn_config_meta'").fetchall()]
             todo = []
             for t in tables:
                 if t.startswith("cp_") or t in self._REHOME_SKIP:
@@ -1553,7 +1569,8 @@ class AppStore:
                 if "tenant_id" not in cols:
                     continue
                 if con.execute('SELECT 1 FROM "%s" WHERE tenant_id = \'default\' LIMIT 1' % t).fetchone():
-                    ddl = con.execute("SELECT sql FROM sqlite_master WHERE name = ?", (t,)).fetchone()
+                    ddl = (con.execute("SELECT sql FROM sqlite_master WHERE name = ?", (t,)).fetchone()
+                           or con.execute("SELECT sql FROM cfg.sqlite_master WHERE name = ?", (t,)).fetchone())
                     no_rowid = "WITHOUT ROWID" in str((ddl or [""])[0] or "").upper()
                     todo.append((t, "name" in cols, no_rowid))
         except Exception as exc:                                  # noqa: BLE001
@@ -5007,7 +5024,7 @@ class AppStore:
                 # is deliberately a new-file-only measure. Existing installs
                 # get INCREMENTAL from the retention engine's compaction,
                 # which sets it on the copy it builds.
-                conn.executescript(
+                conn.executescript(_cfg_store.qualify_config_ddl(
                     """
                     PRAGMA journal_mode=WAL;
                     PRAGMA synchronous=NORMAL;
@@ -5455,7 +5472,7 @@ class AppStore:
                         ON batch_audit_log(tenant_id, ts_utc DESC);
                     CREATE INDEX IF NOT EXISTS idx_batch_audit_batch ON batch_audit_log(batch_id);
                     """
-                )
+                ))
                 # Operator 2026-06-30: batch_types gained per-type email
                 # delivery + PLC auto-trigger config. Additive ALTERs so
                 # existing rows survive.
@@ -6334,6 +6351,7 @@ class AppStore:
             con = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=2.0)
             try:
                 con.execute("PRAGMA busy_timeout=1500")
+                _cfg_store.attach_config(con, self._db_path, timeout_ms=1500)   # config_documents lives there
                 row = con.execute(
                     "SELECT COUNT(*), COALESCE(SUM(version),0), "
                     "COALESCE(MAX(updated_utc),'') FROM config_documents"
@@ -7816,6 +7834,8 @@ class AppStore:
             ("App store (configuration, history, logs, reports)", self._db_path),
             ("App store - write-ahead log", self._db_path + "-wal"),
             ("App store - shared memory", self._db_path + "-shm"),
+            ("Configuration (settings, users, licence, templates)", _cfg_store.config_db_path(self._db_path)),
+            ("Configuration - write-ahead log", _cfg_store.config_db_path(self._db_path) + "-wal"),
             ("Collection telemetry", telemetry_path),
             ("Collection telemetry - write-ahead log", telemetry_path + "-wal"),
             ("Collection telemetry - shared memory", telemetry_path + "-shm"),
@@ -7854,6 +7874,13 @@ class AppStore:
                 ORDER BY name
                 """
             ).fetchall()
+            # The configuration file's tables are listed too (2026-12-08).
+            try:
+                table_rows = list(table_rows) + conn.execute(
+                    "SELECT name FROM cfg.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                    "ORDER BY name").fetchall()
+            except Exception:
+                pass
             for r in table_rows:
                 table_name = str(r["name"])
                 try:

@@ -34,6 +34,23 @@ import os
 import subprocess
 import sys
 
+
+# 2026-12-08: the configuration tables live in trustnode_config.db beside the
+# store; a raw read of the store must attach it (only for the app store).
+def _cfg_conn(path, *a, **k):
+    import os as _os
+    import sqlite3 as _sq
+    c = _sq.connect(path, *a, **k)
+    p = str(path)
+    if p.startswith("file:"):
+        p = p[5:].split("?", 1)[0]
+    if _os.path.basename(p) == "trustnode_app_store.db":
+        try:
+            c.execute("ATTACH DATABASE ? AS cfg", (_os.path.join(_os.path.dirname(_os.path.abspath(p)), "trustnode_config.db"),))
+        except Exception:
+            pass
+    return c
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 env = dict(os.environ)
 env.setdefault("VAL_DURATION_S", "600")
@@ -521,6 +538,16 @@ SOURCE_CHECKS = [
     # transaction and the collection cycle waited 10 s behind it - four
     # holes of 5-11 s in collection while retention ran.
     ("the telemetry prune never blocks the collector", "test_telemetry_prune_never_blocks_collector.py"),
+    # 2026-12-08, the same customer, next morning: program tags vanished from
+    # discovery (members ate the budget); "Compact" timed out and the staged
+    # snapshot replaced a live database at the next start; triggers knew
+    # neither == nor text values.
+    ("collection triggers: == <> text, per gateway", "test_collection_trigger_operators.py"),
+    ("compaction never loses a row and runs at a start", "test_compaction_never_loses_data.py"),
+    ("a gateway paused by a trigger is alive", "test_paused_gateway_is_alive.py"),
+    # 2026-12-08, from the owner: configuration in its own file, existing
+    # installations split at the next start, nothing lost, nothing shadowed.
+    ("configuration lives in its own file", "test_config_store_split.py"),
     # 2026-10-20 storage work: the archive that let 7.8 GB of legacy files
     # go without losing the 10.6M readings only they still held; the four
     # retention dials that were declared and read by nothing; and the
@@ -738,7 +765,7 @@ def _edge_account_preflight() -> str:
     db_path = str(((health.get("workspace") or {}).get("db_path")) or "")
     edge_tenant = ""
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True, timeout=3)
+        con = _cfg_conn("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True, timeout=3)
         row = con.execute("SELECT payload_json FROM config_documents WHERE domain='app_settings' LIMIT 1").fetchone()
         con.close()
         settings = _json.loads(row[0]) if row else {}
@@ -750,7 +777,7 @@ def _edge_account_preflight() -> str:
     admins = []
     try:
         auth_db = os.path.join(os.path.dirname(db_path), "trustnode_auth.db")
-        acon = sqlite3.connect("file:%s?mode=ro" % auth_db.replace("\\", "/"), uri=True, timeout=3)
+        acon = _cfg_conn("file:%s?mode=ro" % auth_db.replace("\\", "/"), uri=True, timeout=3)
         admins = [str(r[0]) for r in acon.execute(
             "SELECT username FROM users WHERE tenant_id = ? AND LOWER(role) IN ('admin','super') "
             "ORDER BY username", (edge_tenant,)).fetchall()]

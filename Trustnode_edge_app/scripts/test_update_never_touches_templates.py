@@ -28,6 +28,26 @@ import json
 import os
 import shutil
 import sqlite3
+
+
+# 2026-12-08: the configuration tables live in trustnode_config.db beside the
+# store (config_store.config_db_path); a raw fixture must see them the way
+# the app does. Self-contained so it needs no app import.
+def _cfg_conn(path, *a, **k):
+    import os as _os
+    import sqlite3 as _sq
+    c = _sq.connect(path, *a, **k)
+    p = str(path)
+    if p.startswith("file:"):
+        p = p[5:].split("?", 1)[0]
+    folder, name = _os.path.dirname(_os.path.abspath(p)), _os.path.basename(p)
+    cfg = _os.path.join(folder, "trustnode_config.db" if name == "trustnode_app_store.db"
+                        else (name[:-3] if name.lower().endswith(".db") else name) + ".config.db")
+    try:
+        c.execute("ATTACH DATABASE ? AS cfg", (cfg,))
+    except Exception:
+        pass
+    return c
 import sys
 import tempfile
 import time
@@ -51,7 +71,7 @@ def check(name, ok, detail=""):
 
 
 def rows(tenant):
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     out = {r[0]: (r[1], r[2]) for r in con.execute(
         "SELECT id, name, definition_json FROM report_templates WHERE tenant_id = ?", (tenant,))}
     con.close()
@@ -59,7 +79,7 @@ def rows(tenant):
 
 
 def put(tenant, tid, name, definition):
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     con.execute("INSERT INTO report_templates (id, tenant_id, name, description, definition_json, created_utc, updated_utc, created_by) "
                 "VALUES (?, ?, ?, '', ?, '2026-10-01 00:00:00', '2026-10-01 00:00:00', 'test')",
                 (tid, tenant, name, json.dumps(definition, separators=(",", ":"))))
@@ -75,7 +95,7 @@ def main() -> int:
     set_current_tenant(EDGE)
     # wait for the import-time / deferred seeders of this process to settle, then start clean
     time.sleep(1.5)
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     con.execute("DELETE FROM report_templates")
     con.commit()
     con.close()
@@ -123,7 +143,7 @@ def main() -> int:
     n1 = reports_v2.seed_report_templates()
     n2 = reports_v2.seed_report_templates()
     batch_ids = [t for t in rows(fresh) if t.startswith("tpl-batch-")]
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     con.execute("DELETE FROM report_templates WHERE tenant_id = ? AND id = ?", (fresh, batch_ids[0] if batch_ids else ""))
     con.commit()
     con.close()

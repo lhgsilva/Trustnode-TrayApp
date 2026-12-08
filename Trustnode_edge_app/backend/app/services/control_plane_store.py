@@ -146,6 +146,9 @@ class ControlPlaneStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        # 2026-12-08: the cp_* tables live in trustnode_config.db (config_store).
+        from app.services.config_store import attach_config
+        attach_config(conn, self._db_path)
         return conn
 
     def _table_has_column(self, conn: sqlite3.Connection, table_name: str, column_name: str) -> bool:
@@ -167,7 +170,7 @@ class ControlPlaneStore:
                 has_col = self._table_has_column(conn, "cp_users", "customer_id")
         if has_col:
             try:
-                conn.execute("CREATE INDEX IF NOT EXISTS ix_cp_users_tenant_customer ON cp_users(tenant_id, customer_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS cfg.ix_cp_users_tenant_customer ON cp_users(tenant_id, customer_id)")
             except Exception:
                 pass
         # Force-change-password flag — set to 1 when an admin issues a
@@ -284,7 +287,7 @@ class ControlPlaneStore:
         with self._lock:
             with self._connect() as conn:
                 cur = conn.cursor()
-                cur.executescript(
+                cur.executescript(__import__("app.services.config_store", fromlist=["qualify_config_ddl"]).qualify_config_ddl(
                     """
                     PRAGMA journal_mode=WAL;
                     PRAGMA foreign_keys=ON;
@@ -489,7 +492,7 @@ class ControlPlaneStore:
                     CREATE INDEX IF NOT EXISTS ix_cp_trial_grants_edge ON cp_trial_grants(license_id, edge_id);
                     CREATE INDEX IF NOT EXISTS ix_cp_trial_grants_tenant ON cp_trial_grants(tenant_id, granted_utc DESC);
                     """
-                )
+                ))
                 cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(cp_edge_activation_codes)").fetchall()}
                 self._ensure_cp_users_customer_column(conn)
                 if "edge_id" not in cols:

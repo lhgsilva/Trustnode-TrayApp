@@ -163,3 +163,81 @@ def applies_to_gateway(rule: Dict[str, Any], gateway_id: str) -> bool:
     if not scope or scope in ("*", "all", "ALL"):
         return True
     return scope == str(gateway_id or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# One comparison for every collection trigger
+# ---------------------------------------------------------------------------
+_TRUE_WORDS = {"1", "true", "on", "yes"}
+_FALSE_WORDS = {"0", "false", "off", "no"}
+
+
+def _as_number(raw: Any):
+    if isinstance(raw, bool):
+        return 1.0 if raw else 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        low = text.lower()
+        if low in _TRUE_WORDS:
+            return 1.0
+        if low in _FALSE_WORDS:
+            return 0.0
+        return None
+
+
+def condition_true(value: Any, value_text: Any, operator: str, threshold: Any) -> bool:
+    """Does the reading satisfy `operator threshold`?
+
+    2026-12-08, requested: "we are missing more conditions, like == <> and
+    value in text". Numbers compare as numbers (a BOOL reads as 1/0, and
+    true/false/on/off are accepted on either side); anything else compares as
+    trimmed, case-insensitive text, where only == and != make sense. A rule
+    whose value is text used to be dropped on apply - saved, shown, and
+    gating nothing.
+    """
+    op = str(operator or ">=").strip()
+    if op in ("=", "eq"):
+        op = "=="
+    elif op in ("<>", "ne", "≠"):
+        op = "!="
+    elif op == "gt":
+        op = ">"
+    elif op == "gte":
+        op = ">="
+    elif op == "lt":
+        op = "<"
+    elif op == "lte":
+        op = "<="
+    left = _as_number(value)
+    if left is None:
+        left = _as_number(value_text)
+    right = _as_number(threshold)
+    if left is not None and right is not None:
+        if op == "<":
+            return left < right
+        if op == "<=":
+            return left <= right
+        if op == ">":
+            return left > right
+        if op == ">=":
+            return left >= right
+        if op == "==":
+            return left == right
+        if op == "!=":
+            return left != right
+        return False
+    lt = str(value_text if value_text is not None else (value if value is not None else "")).strip().lower()
+    rt = str(threshold if threshold is not None else "").strip().lower()
+    if not lt and value is None and value_text is None:
+        return False                       # no reading is never a match
+    if op == "==":
+        return lt == rt
+    if op == "!=":
+        return lt != rt
+    return False

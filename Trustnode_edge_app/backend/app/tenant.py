@@ -87,6 +87,8 @@ def _tenant_from_configured_domains(host_txt: str) -> Optional[str]:
     try:
         conn = sqlite3.connect(db_path, timeout=2.0)
         conn.row_factory = sqlite3.Row
+        from app.services.config_store import attach_config   # cp_tenants lives in trustnode_config.db
+        attach_config(conn, db_path)
         rows = conn.execute(
             "SELECT tenant_id, primary_domain FROM cp_tenants WHERE COALESCE(primary_domain,'') <> ''"
         ).fetchall()

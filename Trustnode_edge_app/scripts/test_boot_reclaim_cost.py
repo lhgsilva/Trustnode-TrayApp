@@ -105,13 +105,26 @@ finally:
 # ------------------------------------------------ a copy to reclaim
 copy = db + ".pre_compaction_20261023_120000"
 open(copy, "wb").write(b"superseded copy")
+# 2026-12-08: the proof is the weekly background integrity check's marker,
+# not a fresh quick_check of the live file at start (167 s on 5.1 GB).
+import json as _json
+import time as _time
 _drop_proven_safety_copies(db)
-check("a superseded copy IS removed when the database is healthy",
+check("a copy is KEPT until the live database has been proven",
+      os.path.exists(copy), "no proof yet, so nothing may be deleted")
+_time.sleep(0.05)
+with open(os.path.join(tmp, ".boot_integrity.json"), "w", encoding="utf-8") as fh:
+    _json.dump({"last_ok_ts": _time.time() + 1}, fh)
+_drop_proven_safety_copies(db)
+check("a superseded copy IS removed once the database is proven healthy",
       not os.path.exists(copy),
       "the reclaim must still happen - this is what frees the disk")
 
 # ------------------------------- the guard still protects a bad database
-bad = os.path.join(tmp, "bad.db")
+# Its own folder: the proof marker is per data directory, and this store has
+# never been proven.
+os.makedirs(os.path.join(tmp, "bad"))
+bad = os.path.join(tmp, "bad", "bad.db")
 make_db(bad, rows=4000)
 with open(bad, "r+b") as fh:          # corrupt the middle of the file
     fh.seek(os.path.getsize(bad) // 2)
@@ -129,9 +142,9 @@ src = open(os.path.join(ROOT, "backend", "app", "services",
                         "retention_engine.py"), encoding="utf-8").read()
 body = src[src.index("def _drop_proven_safety_copies"):]
 body = body[:body.index("\ndef ", 10)]
-check("candidates are looked for BEFORE the integrity check",
-      body.index('startswith(base + ".pre_")') < body.index("PRAGMA quick_check"),
-      "checking first is what cost 15.8s of every boot")
+check("the live database is never read at start to decide",
+      "quick_check" not in body and ".boot_integrity.json" in body,
+      "a quick_check of the live file is a read of the whole store")
 
 print()
 print("RESULT: {0}".format("PASS" if not FAILS else "FAIL - " + ", ".join(FAILS)))

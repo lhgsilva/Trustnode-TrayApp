@@ -683,3 +683,144 @@ a retention policy NOTHING is ever deleted - not history, logs, report
 records or the telemetry file - and the low-disk emergency prune does not
 run either. A deleted row frees pages; the file only shrinks by compaction,
 which needs ~1.2x the file size free.
+
+## 14. One customer day, measured — 2026-12-07/08
+
+Everything below came from one customer edge (RIG 1/RIG 2, 117 tags @ 1 s,
+80 GB store, 13.5 GB telemetry) over two days, and every item has a guard in
+the gate that fails on the code as it was. The rule that paid for itself
+again: **measure the running thing, then change the smallest surface.**
+
+### The app must never hurt itself when a device misbehaves
+
+The RIG 1 controller accepted the connection and returned ZERO symbols.
+Our presence check was skipped because the table was empty, pycomm3 then
+logged a traceback per tag per cycle (~100 KB/s), the worker closed the
+session and uploaded the whole symbol table again every second, and the
+watchdog restarted it every 30 s hiding the cause. Why the controller did
+that is still NOT established (needs their `ab-connect` log line and a tag
+search on that PLC). What is shipped (`plc_manager.py`, `main.py`,
+`test_ab_fault_path.py`):
+
+- an empty tag table is ONE error before any read, naming controller and
+  programs; one `ab-connect ... controller= rev= keyswitch= tags= programs=`
+  line per connect; pylogix names every slot's error;
+- failed cycles back off 0/2/5/15/30 s (`_AB_BACKOFF_S`), a skipped cycle
+  says "next attempt in Ns", the watchdog keeps the device's error beside
+  its own; `logging.getLogger("pycomm3")` is CRITICAL;
+- configured names are resolved to the controller's spelling (base, then
+  UDT members) only when the exact name misses; exact names go byte-identical.
+
+### Nothing a page polls may walk a big table
+
+The Database Overview showed 0 B and Retention "measuring..." all evening;
+`/sync/status` answered after 40 minutes. Measured on a 15M-row store:
+`COUNT(*)` 1.7 s, **`SELECT MIN(id), MAX(id)` in ONE statement 3.0 s** (a
+full scan - SQLite seeks only for a lone MIN or MAX), `MIN/MAX(ts_utc)` 4.0 s,
+the seek forms 0.00 s. On the dev store the same shape is 0.19 s, which is
+why two comments said "two index seeks" about a scan. Now
+(`test_inspector_never_counts_big_tables.py`): the inspector is single-flight
+with a 5 s cache, counts exactly below 100k ids and reports the rowid span
+above it (`rows_estimated`), counts WITHOUT ROWID tables under a 0.5 s
+budget; the census, row-cost measure and storage endpoint use two seeks.
+
+### A background job must never hold the collector's file (again)
+
+Caught by this gate's own 10-minute stage, not by a customer: four 5-11 s
+collection holes exactly while retention pruned `telemetry_samples_raw`. The
+subquery `WHERE sample_ts_utc<? LIMIT ?` had no usable index, so each chunk
+AND the final "nothing left" probe scanned the 2.4 GB file inside a write
+transaction, and the cycle's telemetry write waited 10 s behind it, plus
+10 s more for its failure-audit row into the same locked file. Now the prune
+walks per gateway through `ix_raw_gateway_ts` (0.000 s probe, 0.014 s per
+5,000 rows), pauses as long as it held the lock, and the cycle write gives
+up after 1 s (`CYCLE_WRITE_TIMEOUT_S`). `test_telemetry_prune_never_blocks_collector.py`.
+Re-measured with a retention pass inside the window: cadence max 0.7 s, 0
+holes, historian p95 0.48 s (was 11.5 s / 4 / 6.29 s).
+
+### What a 120 s start really was, and what it was not
+
+Traced every SQL statement of a real start: **706 statements, 1.0 s of SQL,
+nothing reads history** - configuration rows, `LIMIT 1` probes, `MAX(id)`
+seeks. The app does not "load the database". What did read the whole file
+at start, all removed:
+
+- `PRAGMA quick_check` over a staged `.compacted` copy before swapping it in
+  (167 s per 5.1 GB measured -> ~45 min on their copy);
+- `quick_check(1)` over the LIVE store whenever a `.pre_*` safety copy
+  existed - and after every swap one did. The proof is now the weekly
+  background check's `.boot_integrity.json`; nothing is read at start;
+- the weekly background `quick_check` itself, 3 min after boot, saturating
+  the disk under the collector: on a store over 4 GB it now runs only with
+  `TRUSTNODE_BOOT_INTEGRITY_CHECK=always` (`/api/health`: `skipped_large`).
+
+What remains is WAL replay after a kill (clean stops checkpoint) - send the
+`[trustnode][boot] app_store: ... took` lines when a start is slow.
+
+### Compaction: never a snapshot over a live file
+
+"Compact" ran `VACUUM INTO` on the request thread (an hour on 80 GB; the
+page timed out) and the copy was a SNAPSHOT that the next start swapped in
+over a file that had kept collecting - everything since went into
+`.pre_compaction_<stamp>` and the next start's proven-safety sweep deleted
+that file. Now: "Compact" writes `trustnode_app_store.db.compact_requested`;
+`compact_at_boot` does the copy at the next start with nothing open, born
+`auto_vacuum=INCREMENTAL` so later space goes back online every minute
+(25,000 pages/tick, yielding to the collector); a copy behind the live file
+(`_copy_is_behind`: MAX(id) of history/logs, config versions, reports) is
+refused and removed with the reason; `.pre_*` rows newer than the store are
+merged back BEFORE the sweep. Keep every `.pre_compaction_*` file at the
+customer until it has been merged. `test_compaction_never_loses_data.py`.
+A one-day policy makes the FILE small only after one compaction: deleted
+pages are reused, never returned, until then.
+
+### Triggers: every operator, text values, and "paused" is not "dead"
+
+Collection triggers knew `< <= > >=` only, dropped any rule whose value
+was text on apply (saved, shown, gating nothing), and STRING tags never
+reached the gate. `collection_schedule.condition_true` is the one comparator
+(numbers as numbers, BOOL as 1/0, else trimmed case-insensitive text with
+`==`/`<>`); rules keep their raw value; live values carry `value_text`; the
+editor and the live cell match. Rules are scoped per gateway already
+(`applies_to_gateway`). A gateway paused by a rule reads every cycle and
+writes nothing; the status now carries `last_check_utc` and the "worker may
+have died" banner leaves a `collection_blocked` gateway alone.
+`test_collection_trigger_operators.py`, `test_paused_gateway_is_alive.py`.
+
+### Tag discovery: every tag first, members with what is left
+
+The members added for every element of an array of UDTs were emitted tag
+by tag and spent the 5,000 budget on the first controller tags: measured 16
+of 40 controller tags and 0 of 150 program tags offered. Two passes now:
+every controller and program tag with its array elements, then members.
+
+### Configuration in its own file (the §12 structural change)
+
+`trustnode_config.db` beside the store holds the 25 configuration tables
+(config_documents*, sync_*, auth_settings, tenant_aliases, retention_policy*,
+scheduled_reports, report_templates, cp_*). Every connection ATTACHes it as
+`cfg`; unqualified SQL is unchanged. Measured traps, all guarded
+(`test_config_store_split.py`): an unqualified `CREATE TABLE IF NOT EXISTS`
+makes a twin in main that SHADOWS the moved table (schema scripts go
+through `qualify_config_ddl` at execution); unqualified `CREATE INDEX` on a
+moved table fails; `BEGIN IMMEDIATE/EXCLUSIVE` locks EVERY attached file
+(deferred transactions lock only what they write - config saves are
+deferred, so a save completes in < 0.5 s while the history file is held).
+Existing installations: `migrate_config_tables` runs at start in
+`_resolve_db_path`, copies each table with verified counts, renames the
+original `zz_moved_<t>` as the undo for one release; a restored pre-split
+backup is split again and WINS. Backups stay one self-contained old-shape
+file. Never show the operator a database size as a reason for anything;
+`desktop/main.js` and the Retention page no longer do.
+
+### Results, same build (2026-12-08 17:57 UTC, backend 17:55)
+
+146 source checks PASS. Live dev workspace split at first start: 24
+tables, 4,322 rows, 0.3 s; `trustnode_config.db` 1 MB; store construction
+0.1 s. Gate stage with a retention pass inside its window: delivery 194%,
+cadence p50 0.507 s / max 1.1 s, holes 0, historian freshness p95 0.53 s,
+0 of 293 samples stale, 0 stalls, CPU p50 0%. The 09:13 build before this
+day's second round ran a 7-hour soak clean (cadence max 0.7 s, 12,502
+samples none stale). The customer's packaged-binary upgrade proof
+(`test_upgrade_over_existing.py`, a copy of a real workspace): boots,
+splits, loses nothing, second boot a no-op.

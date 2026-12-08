@@ -2528,6 +2528,38 @@ function parseForcedClientModules() {
   }
 }
 
+// One comparison for a collection trigger, the same rule the backend gate
+// applies (collection_schedule.condition_true): numbers as numbers (BOOL and
+// true/false/on/off count as 1/0), otherwise trimmed case-insensitive text
+// with == / <>.
+function triggerConditionTrue(value, valueText, operator, threshold) {
+  const asNum = (raw) => {
+    if (typeof raw === "boolean") return raw ? 1 : 0;
+    if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+    const t = String(raw ?? "").trim();
+    if (!t) return null;
+    const n = Number(t);
+    if (!Number.isNaN(n)) return n;
+    const low = t.toLowerCase();
+    if (["true", "on", "yes"].includes(low)) return 1;
+    if (["false", "off", "no"].includes(low)) return 0;
+    return null;
+  };
+  let op = String(operator || ">=").trim();
+  if (op === "=" || op === "eq") op = "==";
+  if (op === "<>" || op === "ne") op = "!=";
+  let left = asNum(value);
+  if (left === null) left = asNum(valueText);
+  const right = asNum(threshold);
+  if (left !== null && right !== null) return compareByOperator(left, op, right);
+  const lt = String(valueText ?? (value ?? "")).trim().toLowerCase();
+  const rt = String(threshold ?? "").trim().toLowerCase();
+  if (value == null && valueText == null) return false;
+  if (op === "==") return lt === rt;
+  if (op === "!=") return lt !== rt;
+  return false;
+}
+
 function compareByOperator(value, operator, threshold) {
   if (operator === "<") return value < threshold;
   if (operator === "<=") return value <= threshold;
@@ -6875,8 +6907,9 @@ function AppShell() {
       if (isPlcUnreachableError(rt.last_error)) {
         faults.push({ key: `${gid}:plc_unreachable`, gateway_id: gid, gateway_name: gname,
           fault: "PLC unreachable", detail: String(rt.last_error || "") });
-      } else if (rt.running === true) {
-        // Only meaningful while the worker claims to be running.
+      } else if (rt.running === true && rt.collection_blocked !== true) {
+        // Only meaningful while the worker claims to be running - and not
+        // paused by a trigger (2026-12-08: that is the rule, not a fault).
         const lc = parseTimestampMs(String(rt.last_check_utc || ""));
         const lw = parseTimestampMs(String(rt.db_last_write_utc || ""));
         const nowMs = Date.now();
@@ -13940,11 +13973,16 @@ function AppShell() {
     const ageMs = Date.now() - parseTimestampMs(latest.ts || "");
     const staleMs = Math.max(5000, intervalMs * 4);
     if (!Number.isFinite(ageMs) || ageMs > staleMs) return { ok: null, label: "Stale", valueText: "-", ageText: "-" };
+    // 2026-12-08: the same comparison the gate makes - numbers as numbers, a
+    // text value (STRING tag, true/false) as trimmed case-insensitive text
+    // with == / <>. A text tag used to show "No Data" here.
     const valueNum = Number(latest.value);
-    if (Number.isNaN(valueNum)) return { ok: null, label: "No Data", valueText: "-", ageText: "-" };
-    const ok = compareByOperator(valueNum, String(trigger.operator || ">="), Number(trigger.value));
+    const hasText = latest.value_text != null && String(latest.value_text) !== "";
+    if ((latest.value == null || Number.isNaN(valueNum)) && !hasText) return { ok: null, label: "No Data", valueText: "-", ageText: "-" };
+    const ok = triggerConditionTrue(latest.value, latest.value_text, String(trigger.operator || ">="), trigger.value);
     const ageSec = Math.max(0, Math.floor(ageMs / 1000));
-    return { ok, label: ok ? "TRUE" : "FALSE", valueText: String(valueNum), ageText: `${ageSec}s` };
+    const shown = (latest.value != null && !Number.isNaN(valueNum)) ? String(valueNum) : String(latest.value_text);
+    return { ok, label: ok ? "TRUE" : "FALSE", valueText: shown, ageText: `${ageSec}s` };
   };
   const getLimitRuleLiveStatus = (rule) => {
     if (!rule?.gateway_id || !rule?.tag_name) return { ok: null, label: "No Data", valueText: "-", ageText: "-" };
@@ -16823,8 +16861,16 @@ const getGatewayHealth = (gateway) => {
       setError("A tag trigger needs a tag.");
       return;
     }
-    if (!isSchedule && (!valueRaw || Number.isNaN(valueNum))) {
-      setError("Trigger condition value must be numeric.");
+    // 2026-12-08: a value may be text ("Heating", "true") - compared with
+    // == / <>; the four ordering operators still need a number.
+    const operatorRaw = String(collectionTriggerForm.operator || ">=");
+    const textOk = ["==", "!="].includes(operatorRaw);
+    if (!isSchedule && !valueRaw) {
+      setError("Trigger condition value is required.");
+      return;
+    }
+    if (!isSchedule && Number.isNaN(valueNum) && !textOk) {
+      setError("A text value needs == or <>; the other operators need a number.");
       return;
     }
     if (isSchedule && collectionTriggerForm.schedule_interval === "one_time"
@@ -16838,7 +16884,7 @@ const getGatewayHealth = (gateway) => {
       kind,
       tag_name: isSchedule ? "" : tagName,
       operator: collectionTriggerForm.operator || ">=",
-      value: isSchedule ? 0 : valueNum,
+      value: isSchedule ? 0 : (Number.isNaN(valueNum) ? valueRaw : valueNum),
       schedule_interval: isSchedule ? String(collectionTriggerForm.schedule_interval || "daily") : "",
       schedule_start: isSchedule ? String(collectionTriggerForm.schedule_start || "08:00") : "",
       schedule_stop: isSchedule ? String(collectionTriggerForm.schedule_stop || "18:00") : "",
@@ -23141,6 +23187,10 @@ const getGatewayHealth = (gateway) => {
               // may have died" banner. Fixes the double-banner the operator saw
               // during a PLC power-cycle.
               if (isPlcUnreachableError(rt.last_error)) return false;
+              // 2026-12-08: a gateway paused by a trigger reads every cycle
+              // and writes nothing - that is the rule working, not a dead
+              // worker. The status says so; never call it a zombie.
+              if (rt.collection_blocked === true) return false;
               const gid = String(g?.id || "");
               if (!stamps.has(gid)) stamps.set(gid, nowMs);
               const runningFor = nowMs - (stamps.get(gid) || nowMs);
@@ -34297,17 +34347,18 @@ const getGatewayHealth = (gateway) => {
                   <option value="<=">{"<="}</option>
                   <option value=">">{">"}</option>
                   <option value=">=">{">="}</option>
+                  <option value="==">{"== (equal)"}</option>
+                  <option value="!=">{"<> (not equal)"}</option>
                 </select>
               </label>
               <label>
                 Condition Value
                 <input
-                  type="number"
-                  step="any"
-                  value={collectionTriggerForm.value}
+                  type="text"
+                  value={collectionTriggerForm.value ?? ""}
                   onChange={(e) => setCollectionTriggerForm({ ...collectionTriggerForm, value: e.target.value })}
                   disabled={!canEditPage("triggers_and_limits")}
-                  placeholder="Value"
+                  placeholder="A number, true/false, or text (with == / <>)"
                 />
               </label>
                 </>

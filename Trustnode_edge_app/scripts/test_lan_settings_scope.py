@@ -49,6 +49,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 PASS, FAIL = [], []
 
 
+
+def _cfg_conn(path):
+    """2026-12-08: the configuration tables live in trustnode_config.db beside
+    the store; a raw fixture must see them the way the app does."""
+    import sqlite3 as _sq
+    from app.services.config_store import attach_config as _attach
+    c = _sq.connect(path)
+    _attach(c, path)
+    return c
+
 def check(name, ok, detail=""):
     (PASS if ok else FAIL).append(name)
     print("  %-62s %s%s" % (name, "PASS" if ok else "FAIL",
@@ -67,7 +77,7 @@ def main() -> int:
     db = os.environ["TRUSTNODE_APP_STORE_PATH"]
 
     def put(scope_key, domain, payload, when):
-        with sqlite3.connect(db) as c:
+        with _cfg_conn(db) as c:
             c.execute(
                 "INSERT OR REPLACE INTO config_documents_scoped "
                 "(scope_key, domain, payload_json, version, updated_utc) "
@@ -138,7 +148,7 @@ def main() -> int:
           set(s) <= set(lan._LAN_KEYS), json.dumps(sorted(s)))  # noqa: SLF001
 
     # After the seed they must live in THIS edge's scope, not the shared table.
-    with sqlite3.connect(db) as c:
+    with _cfg_conn(db) as c:
         rows = c.execute("SELECT scope_key FROM config_documents_scoped "
                          "WHERE domain='lan_sharing'").fetchall()
     check("  they are stored against this edge",
@@ -164,7 +174,7 @@ def main() -> int:
           and after.get("lan_bind_host") == "0.0.0.0", json.dumps(after))
 
     # And a second edge in the same file must not see edge-1's answer.
-    with sqlite3.connect(db) as c:
+    with _cfg_conn(db) as c:
         c.execute("UPDATE config_documents SET payload_json = ? WHERE domain='app_settings'",
                   (json.dumps({
                       "edge_id": "edge-9", "customer_id": "cust-z", "tenant_id": T,

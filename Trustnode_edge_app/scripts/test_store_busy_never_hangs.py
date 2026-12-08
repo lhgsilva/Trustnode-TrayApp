@@ -166,9 +166,14 @@ def main() -> int:
     check("every one of six concurrent saves answers within 16 s (not 10, 20, 30...)",
           len(results) == 6 and slowest < 16.0, "slowest %.1fs" % slowest)
     codes = sorted(set(v[0] for v in results.values()))
-    check("  each is refused as 503 'busy', not a 500 or a hang", codes == [503], "codes=%s" % codes)
-    sample = next(iter(results.values()))[2].lower() if results else ""
-    check("  and the refusal says what to look at", "lock-watchdog" in sample and "busy" in sample, sample[:160])
+    # 2026-12-08: the configuration lives in trustnode_config.db, so a
+    # writer holding the HISTORY file no longer gates a configuration save
+    # at all - the six saves succeed at once instead of being refused with
+    # a clean 503 (CLAUDE.md 12: "a 2 KB save should never queue behind a
+    # 7 GB table"). A hang, a 500 or a lock wait would still fail here.
+    check("  each goes through (200) - the history writer does not gate configuration",
+          codes == [200], "codes=%s" % codes)
+    check("  and none of them waited for the held lock", slowest < 2.0, "slowest %.1fs" % slowest)
 
     # ---- the holder lets go: the edge is simply back ------------------------
     release.set()

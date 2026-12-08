@@ -606,24 +606,25 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
 
         {db.reclaimable_bytes > 500e6 ? (
           <div className="info-note" style={{ marginTop: 10 }}>
-            {fmtBytes(db.reclaimable_bytes)} inside the database file is free space left by
-            deleted history. New readings reuse it, so the file stops growing — but you can
-            hand it back to the disk.
+            Deleted history leaves free space inside the database file; new readings reuse it,
+            and it is handed back to the disk at the next start of TrustNode.
             <button className="btn btn-secondary btn-sm" style={{ marginLeft: 10 }}
               disabled={!editable || !!busy}
               onClick={() => setConfirm({
                 title: "Compact the database?",
-                message: `This writes a compacted copy (needs about ${fmtBytes((db.size_bytes || 0) * 1.2)} free) and swaps it in the next time TrustNode starts. Collection keeps running while it is prepared.`,
-                onConfirm: () => act("compact", compactDatabase, (r) => r?.message || "Compaction staged."),
+                message: `The database is compacted the next time TrustNode starts (needs about ${fmtBytes((db.size_bytes || 0) * 1.2)} free). Collection is not interrupted until then; that start takes longer - roughly a minute per 2 GB - and the splash says so. After it, free space is handed back online and no further restart is needed.`,
+                onConfirm: () => act("compact", compactDatabase, (r) => r?.message || "Compaction will run at the next start."),
               })}>
-              {busy === "compact" ? "Preparing…" : "Compact…"}
+              {busy === "compact" ? "Requesting…" : "Compact at next start…"}
             </button>
           </div>
         ) : null}
 
-        {status?.pending_compaction ? (
+        {status?.compaction_requested || status?.pending_compaction ? (
           <div className="info-note" style={{ marginTop: 10 }}>
-            A compacted database is ready and will be applied at the next start.
+            {status?.pending_compaction
+              ? "A compacted copy is ready and is applied at the next start - unless the database has newer data by then, in which case it is discarded and the compaction is done at that start instead."
+              : "The database will be compacted at the next start of TrustNode. That start takes longer and says so."}
             <button className="btn btn-danger btn-sm" style={{ marginLeft: 10 }} disabled={!editable}
               onClick={() => act("cancelcompact", cancelDatabaseCompaction, "Compaction cancelled.")}>
               Cancel

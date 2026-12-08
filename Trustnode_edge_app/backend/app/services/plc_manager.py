@@ -675,6 +675,7 @@ class GatewayWorker:
             distribution_stalled_s=_dist_stalled_s(),
             distribution_stage=_dist_stage(),
             distribution_restarts=_dist_restarts(),
+            last_check_utc=getattr(self, "_last_check_utc", None),
         )
 
     def _get_collection_executor(self) -> ThreadPoolExecutor:
@@ -866,6 +867,10 @@ class GatewayWorker:
                 # persistence so a slow/dead sink doesn't make a healthy
                 # PLC look dead.
                 self._last_progress_mono = time.monotonic()
+                # ...and the wall-clock "check" the page reads, so a cycle
+                # that a trigger then pauses still counts as the worker
+                # being alive (status.last_check_utc).
+                self._last_check_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
                 # Surface a non-fatal "some tags are bad" summary from the
                 # AB readers, OR clear it on a clean cycle. The UI shows
                 # this in the gateway status footer; the historian still
@@ -1169,17 +1174,7 @@ class GatewayWorker:
             return True, None
 
         latest_by_tag = {str(r.tag_name or "").strip().lower(): r for r in readings}
-
-        def _cmp(value: float, operator: str, threshold: float) -> bool:
-            if operator == "<":
-                return value < threshold
-            if operator == "<=":
-                return value <= threshold
-            if operator == ">":
-                return value > threshold
-            if operator == ">=":
-                return value >= threshold
-            return False
+        from app.services.collection_schedule import condition_true as _cmp
 
         hit = False
         for tr in triggers:
@@ -1190,13 +1185,12 @@ class GatewayWorker:
             if not reading:
                 continue
             # A failed read (value None / BAD quality) must never satisfy a
-            # trigger — absence of data is not a threshold crossing.
-            if reading.value is None:
+            # trigger — absence of data is not a threshold crossing. A STRING
+            # tag reads as value None with value_text set, and is GOOD.
+            if reading.value is None and (reading.value_text is None or int(reading.quality or 0) < 192):
                 continue
             try:
-                threshold = float(tr.get("value"))
-                op = str(tr.get("operator") or ">=").strip()
-                if _cmp(float(reading.value), op, threshold):
+                if _cmp(reading.value, reading.value_text, str(tr.get("operator") or ">="), tr.get("value")):
                     hit = True
                     break
             except Exception:
@@ -4781,16 +4775,9 @@ class PLCManager:
     def _normalize_tag(self, raw: str) -> str:
         return str(raw or "").strip().lower()
 
-    def _compare_by_operator(self, value: float, operator: str, threshold: float) -> bool:
-        if operator == "<":
-            return value < threshold
-        if operator == "<=":
-            return value <= threshold
-        if operator == ">":
-            return value > threshold
-        if operator == ">=":
-            return value >= threshold
-        return False
+    def _compare_by_operator(self, value: Any, operator: str, threshold: Any, value_text: Any = None) -> bool:
+        from app.services.collection_schedule import condition_true
+        return condition_true(value, value_text, operator, threshold)
 
     def note_external_readings(self, source_id: str,
                                values: Dict[str, Any],
@@ -4926,9 +4913,17 @@ class PLCManager:
                 _scope = str(tr.get("gateway_id") or "").strip()
                 trig_gid = _scope if _scope else gid
                 op = str(tr.get("operator") or ">=").strip()
-                try:
-                    val = float(tr.get("value"))
-                except Exception:
+                # 2026-12-08: the value is kept as written. float() here
+                # DROPPED a rule whose value was text - saved, shown on the
+                # page, gating nothing - and "Phase == Heating" is a rule.
+                val = tr.get("value")
+                if isinstance(val, str):
+                    val = val.strip()
+                    try:
+                        val = float(val)
+                    except ValueError:
+                        pass
+                if val is None or val == "":
                     continue
                 trigger_type = str(tr.get("trigger_type") or "continuous").strip().lower()
                 if trigger_type not in ("continuous", "one_time"):
@@ -4981,12 +4976,15 @@ class PLCManager:
             tag = self._normalize_tag(r.tag_name)
             if not tag:
                 continue
-            # Skip failed reads (value None): float(None) would raise and break
-            # the whole collection gate, and a bad read must not overwrite the
-            # last known-good live value.
-            if r.value is None:
+            # Skip failed reads (value None and no text): a bad read must not
+            # overwrite the last known-good live value. A STRING tag arrives
+            # as value None + value_text and is kept, so a rule can compare it.
+            if r.value is None and (r.value_text is None or int(r.quality or 0) < 192):
                 continue
-            self.global_live_values[f"{gateway_id}::{tag}"] = {"value": float(r.value), "ts_epoch": now_epoch}
+            self.global_live_values[f"{gateway_id}::{tag}"] = {
+                "value": (float(r.value) if r.value is not None else None),
+                "value_text": (str(r.value_text) if r.value_text is not None else None),
+                "ts_epoch": now_epoch}
 
         all_triggers = [t for t in self.global_collection_triggers
                         if bool(t.get("enabled", True))]
@@ -5046,24 +5044,28 @@ class PLCManager:
             if not tag:
                 continue
             value = None
+            value_text = None
             value_ts = None
             if trig_gid:
                 entry = self.global_live_values.get(f"{trig_gid}::{tag}")
                 if isinstance(entry, dict):
                     value = entry.get("value")
+                    value_text = entry.get("value_text")
                     value_ts = entry.get("ts_epoch")
             elif gid and isinstance(self.global_live_values.get(f"{gid}::{tag}"), dict):
                 entry = self.global_live_values.get(f"{gid}::{tag}")
                 value = entry.get("value")
+                value_text = entry.get("value_text")
                 value_ts = entry.get("ts_epoch")
             else:
                 for k, entry in self.global_live_values.items():
                     if k.endswith(f"::{tag}"):
                         if isinstance(entry, dict):
                             value = entry.get("value")
+                            value_text = entry.get("value_text")
                             value_ts = entry.get("ts_epoch")
                         break
-            if value is None:
+            if value is None and value_text is None:
                 continue
             worker = self.workers.get(trig_gid or gid) if (trig_gid or gid) else None
             interval_ms = max(200, int(getattr(worker.config, "interval_ms", 1000) if worker else 1000))
@@ -5071,7 +5073,7 @@ class PLCManager:
             if value_ts is None or (now_epoch - float(value_ts)) > stale_after_sec:
                 continue
             evaluated += 1
-            cur_ok = self._compare_by_operator(float(value), str(tr.get("operator") or ">=").strip(), float(tr.get("value")))
+            cur_ok = self._compare_by_operator(value, str(tr.get("operator") or ">=").strip(), tr.get("value"), value_text)
             trigger_type = str(tr.get("trigger_type") or "continuous").strip().lower()
             trigger_key = str(tr.get("trigger_key") or f"{trig_gid}|{tag}|{tr.get('operator')}|{tr.get('value')}|continuous")
             if trigger_type == "one_time":
@@ -5853,6 +5855,8 @@ class PLCManager:
                 _seen_gw: set = set()
                 _seen_db: set = set()
                 con = _sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+                from app.services.config_store import attach_config as _attach_cfg
+                _attach_cfg(con, db_path)
                 try:
                     for (payload,) in con.execute(
                         "SELECT payload_json FROM config_documents_scoped WHERE domain='gateway_configurations'"

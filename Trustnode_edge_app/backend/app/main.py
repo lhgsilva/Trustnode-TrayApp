@@ -723,6 +723,18 @@ def _integrity_marker_path() -> str | None:
         return None
 
 
+#: Above this the weekly background quick_check is not run on its own (see
+#: the skipped_large branch at start-up).
+_INTEGRITY_WEEKLY_MAX_BYTES = 4 * 1024 ** 3
+
+
+def _store_bytes_for_integrity() -> int:
+    try:
+        return int(os.path.getsize(str(getattr(app_store, "_db_path", "") or "")))
+    except Exception:
+        return 0
+
+
 def _integrity_policy() -> tuple[str, str | None, float | None]:
     policy = str(os.environ.get("TRUSTNODE_BOOT_INTEGRITY_CHECK", "weekly") or "weekly").strip().lower()
     if policy not in {"weekly", "always", "never"}:
@@ -933,6 +945,17 @@ async def _deferred_startup() -> None:
                 {"status": "skipped_recent", "last_ok_utc": _iso_from_ts(_integ_last_ok)})
         print(f"[trustnode][boot][integrity] skipped — last OK check "
               f"{(_time_mod.time() - _integ_last_ok) / 3600:.1f}h ago (weekly policy)", flush=True)
+    elif _integ_policy == "weekly" and _store_bytes_for_integrity() > _INTEGRITY_WEEKLY_MAX_BYTES:
+        # 2026-12-08: quick_check reads the whole file - measured 167 s for
+        # 5.1 GB, so ~45 min of saturated disk on a customer's 80 GB store,
+        # three minutes after every start until it first passes, with the
+        # collector writing underneath it. It is diagnostic only (nothing
+        # waits for it; SQLite reports a damaged file on use regardless), so
+        # on a store this size it runs only when asked for (policy=always).
+        setattr(app_store, "_last_integrity_results",
+                {"status": "skipped_large", "policy": _integ_policy})
+        print("[trustnode][boot][integrity] skipped on this store size (weekly policy; "
+              "set TRUSTNODE_BOOT_INTEGRITY_CHECK=always to run it)", flush=True)
     else:
         setattr(app_store, "_last_integrity_results",
                 {"status": "scheduled", "starts_in_s": _integ_delay_s, "policy": _integ_policy})
@@ -1146,6 +1169,8 @@ async def _deferred_startup() -> None:
                     db_path = getattr(app_store, "_db_path", None)
                     if db_path:
                         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+                        from app.services.config_store import attach_config as _attach_cfg
+                        _attach_cfg(con, db_path)
                         # 2026-10-30, CLAUDE.md rule 1b: this selected EVERY
                         # scoped users_access document in the file and fed
                         # them all into this edge's login store. One file

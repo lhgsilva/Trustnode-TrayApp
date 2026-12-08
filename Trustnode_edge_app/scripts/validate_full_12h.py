@@ -40,6 +40,23 @@ import json
 import os
 import re
 import sqlite3
+
+
+# 2026-12-08: the configuration tables live in trustnode_config.db beside the
+# store; a raw read of the store must attach it (only for the app store).
+def _cfg_conn(path, *a, **k):
+    import os as _os
+    import sqlite3 as _sq
+    c = _sq.connect(path, *a, **k)
+    p = str(path)
+    if p.startswith("file:"):
+        p = p[5:].split("?", 1)[0]
+    if _os.path.basename(p) == "trustnode_app_store.db":
+        try:
+            c.execute("ATTACH DATABASE ? AS cfg", (_os.path.join(_os.path.dirname(_os.path.abspath(p)), "trustnode_config.db"),))
+        except Exception:
+            pass
+    return c
 import statistics
 import sys
 import time
@@ -84,7 +101,7 @@ def _busiest_gateway(default: str = "") -> str:
         return forced
     try:
         import sqlite3
-        con = sqlite3.connect("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
+        con = _cfg_conn("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
         try:
             # Busiest writer in the last 10 minutes. Metrics are the app
             # reporting on itself, not a collected device.
@@ -104,7 +121,7 @@ def _busiest_gateway(default: str = "") -> str:
         # to be watching.
         try:
             import json as _json
-            con2 = sqlite3.connect("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
+            con2 = _cfg_conn("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
             try:
                 cfg = con2.execute(
                     "SELECT payload_json FROM config_documents_scoped "
@@ -115,7 +132,7 @@ def _busiest_gateway(default: str = "") -> str:
             ids = {str(g.get("id")) for g in (_json.loads(cfg[0]) if cfg else [])
                    if isinstance(g, dict) and g.get("id")}
             if ids and busiest not in ids:
-                con3 = sqlite3.connect("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
+                con3 = _cfg_conn("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
                 try:
                     for r in con3.execute(
                             "SELECT gateway_id, COUNT(*) c FROM historian_readings "
@@ -218,7 +235,7 @@ def parse_ts(ts) -> datetime | None:
 
 
 def ro(path: str) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=4.0)
+    return _cfg_conn(f"file:{path}?mode=ro", uri=True, timeout=4.0)
 
 
 # ------------------------------------------------------------------- auth

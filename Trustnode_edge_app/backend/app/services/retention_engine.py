@@ -538,6 +538,10 @@ class RetentionStore:
         else:
             conn = sqlite3.connect(self.db_path, timeout=timeout)
         conn.row_factory = sqlite3.Row
+        # 2026-12-08: retention_policy_v2 (and every other configuration
+        # table) lives in trustnode_config.db; see config_store.
+        from app.services.config_store import attach_config
+        attach_config(conn, self.db_path)
         try:
             conn.execute("PRAGMA busy_timeout=%d" % int(max(0.0, float(timeout)) * 1000))
             if not readonly:
@@ -556,7 +560,8 @@ class RetentionStore:
                 return
             conn = self.connect()
             try:
-                conn.executescript(SCHEMA_SQL)
+                from app.services.config_store import qualify_config_ddl
+                conn.executescript(qualify_config_ddl(SCHEMA_SQL))
                 conn.commit()
                 self._schema_ready = True
             finally:
@@ -983,25 +988,42 @@ class BackupManager:
             src = self.store.connect(readonly=True)
             try:
                 objects = src.execute(
-                    "SELECT name, type, sql FROM sqlite_master "
+                    "SELECT name, type, sql, 'src' AS home FROM sqlite_master "
                     "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
                 ).fetchall()
-                tables = [r["name"] for r in objects
-                          if r["type"] == "table" and r["name"] not in _BULK_TABLES]
+                # 2026-12-08: the configuration tables live in the attached
+                # configuration file; the backup still comes out as ONE file
+                # in the shape every earlier build wrote (and restores from).
+                try:
+                    objects = list(objects) + src.execute(
+                        "SELECT name, type, sql, 'srccfg' AS home FROM cfg.sqlite_master "
+                        "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name <> 'tn_config_meta'"
+                    ).fetchall()
+                except Exception:
+                    pass
+                tables = [(r["name"], r["home"]) for r in objects
+                          if r["type"] == "table" and r["name"] not in _BULK_TABLES
+                          and not r["name"].startswith("zz_moved_")]
+                table_names = {t for t, _h in tables}
                 # 1. schema for the tables we keep
                 for r in objects:
-                    if r["type"] == "table" and r["name"] in tables:
+                    if r["type"] == "table" and r["name"] in table_names:
                         dst.execute(r["sql"])
             finally:
                 src.close()
             # 2. rows, in one transaction, reading the live DB read-only
             dst.execute("PRAGMA journal_mode=WAL")
             dst.execute("ATTACH DATABASE ? AS src", (self.store.db_path,))
+            from app.services.config_store import config_db_path as _cfg_path
+            try:
+                dst.execute("ATTACH DATABASE ? AS srccfg", (_cfg_path(self.store.db_path),))
+            except Exception:
+                pass
             dst.execute("BEGIN")
             copied = 0
-            for t in tables:
+            for t, home in tables:
                 try:
-                    cur = dst.execute(f'INSERT INTO main."{t}" SELECT * FROM src."{t}"')
+                    cur = dst.execute(f'INSERT INTO main."{t}" SELECT * FROM {home}."{t}"')
                     copied += max(0, int(cur.rowcount or 0))
                 except Exception as exc:
                     log.warning("config backup: table %s skipped (%s)", t, exc)
@@ -1060,6 +1082,27 @@ class BackupManager:
             src.backup(dst, pages=2048, progress=_progress, sleep=0.02)
             dst.close()
             src.close()
+            # 2026-12-08: the configuration file's tables ride along, so the
+            # backup is one self-contained file in the shape every earlier
+            # build wrote; a restore splits them out again at the next start.
+            try:
+                from app.services.config_store import CONFIG_TABLES, config_db_path as _cfg_path
+                out = sqlite3.connect(tmp, timeout=60.0)
+                try:
+                    out.execute("ATTACH DATABASE ? AS srccfg", (_cfg_path(self.store.db_path),))
+                    for name, sql in out.execute(
+                            "SELECT name, sql FROM srccfg.sqlite_master WHERE type='table' AND sql IS NOT NULL "
+                            "AND name <> 'tn_config_meta'").fetchall():
+                        if name not in CONFIG_TABLES:
+                            continue
+                        out.execute(f'DROP TABLE IF EXISTS main."{name}"')
+                        out.execute(sql)
+                        out.execute(f'INSERT INTO main."{name}" SELECT * FROM srccfg."{name}"')
+                    out.commit()
+                finally:
+                    out.close()
+            except Exception as exc:
+                log.warning("full backup: configuration tables not included (%s)", exc)
             os.replace(tmp, final)
         except Exception as exc:
             for h in (dst, src):
@@ -1233,9 +1276,9 @@ def _drop_proven_safety_copies(db_path: str) -> None:
     if not os.path.exists(db_path):
         return
     # 2026-10-23: look for something to reclaim BEFORE verifying the live
-    # database. The quick_check below exists to make a DELETION safe, and
-    # reading a multi-gigabyte store to decide whether to delete files that
-    # do not exist is the most expensive no-op in the boot path.
+    # database. The proof exists to make a DELETION safe, and reading a
+    # multi-gigabyte store to decide whether to delete files that do not
+    # exist is the most expensive no-op in the boot path.
     #
     # Measured on a 7.3 GB install with no `.pre_` copies at all:
     # _resolve_db_path took 15.8s of a 15.9s AppStore() - effectively the
@@ -1244,24 +1287,35 @@ def _drop_proven_safety_copies(db_path: str) -> None:
     # customer's history grows.
     try:
         candidates = [n for n in os.listdir(folder)
-                      if n.startswith(base + ".pre_")]
+                      if n.startswith(base + ".pre_") or n.startswith(base + ".merged_")]
     except Exception:
         return
     if not candidates:
         return                  # nothing to delete, nothing to prove
+    # 2026-12-08: the proof used to be a fresh integrity PRAGMA over the LIVE
+    # file, here, at start - a read of the whole store (measured 167 s on a
+    # 5.1 GB file; the customer's is 80 GB) on every start that found a copy,
+    # and after a swap there is always one. The weekly integrity check that
+    # runs in the background after boot writes .boot_integrity.json beside
+    # the store when the live file passes; a copy older than that proof may
+    # go. Nothing is read at start to decide.
+    proven_at = 0.0
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"),
-                              uri=True, timeout=10.0)
-        try:
-            if str(con.execute("PRAGMA quick_check(1)").fetchone()[0]).lower() != "ok":
-                return          # keep every copy: the live file is suspect
-        finally:
-            con.close()
+        marker = os.path.join(folder, ".boot_integrity.json")
+        with open(marker, "r", encoding="utf-8") as fh:
+            proven_at = float((json.load(fh) or {}).get("last_ok_ts") or 0.0)
     except Exception:
-        return                  # cannot verify -> keep them
+        proven_at = 0.0
+    if proven_at <= 0.0:
+        return                  # not proven yet: keep every copy
     freed = 0
     for name in sorted(candidates):
         victim = os.path.join(folder, name)
+        try:
+            if os.path.getmtime(victim) >= proven_at:
+                continue        # newer than the proof: keep it
+        except OSError:
+            continue
         try:
             size = os.path.getsize(victim)
             os.remove(victim)
@@ -1275,6 +1329,185 @@ def _drop_proven_safety_copies(db_path: str) -> None:
               % (freed / 1e9), flush=True)
 
 
+#: Written by "Compact" (and by auto-compact when the file is mostly free
+#: pages). The compaction itself happens at the next start, before anything
+#: opens the database - the only moment a copy cannot go stale.
+COMPACT_REQUEST_SUFFIX = ".compact_requested"
+#: Tables whose newest row tells whether a copy of the store is behind the
+#: live file. One seek each.
+_MARK_TABLES = (("historian_readings", "id"), ("app_logs", "id"),
+                ("config_documents_scoped", "version"), ("generated_reports", "rowid"))
+
+
+def _db_marks(path: str) -> Dict[str, int]:
+    """Newest row of each mark table, by seek. Missing table -> 0."""
+    out: Dict[str, int] = {}
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=10.0)
+    except Exception:
+        return out
+    try:
+        for table, col in _MARK_TABLES:
+            try:
+                row = con.execute(f'SELECT MAX("{col}") FROM "{table}"').fetchone()
+                out[table] = int(row[0] or 0) if row else 0
+            except Exception:
+                out[table] = 0
+    finally:
+        con.close()
+    return out
+
+
+def _copy_is_usable(path: str) -> bool:
+    """A copy VACUUM INTO or a backup produced: readable schema and a file
+    exactly page_count pages long. NOT quick_check - that reads the whole
+    file (minutes on a customer's 58 GB) and it ran on every start that found
+    a copy waiting (2026-12-08)."""
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=10.0)
+        try:
+            tables = int(con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0])
+            page_size = int(con.execute("PRAGMA page_size").fetchone()[0])
+            page_count = int(con.execute("PRAGMA page_count").fetchone()[0])
+        finally:
+            con.close()
+    except Exception:
+        return False
+    return tables > 0 and page_size * page_count == os.path.getsize(path)
+
+
+def _copy_is_behind(copy_path: str, live_path: str) -> Optional[str]:
+    """Why the copy must NOT replace the live file, or None when it may.
+
+    2026-12-08: a compacted copy was a snapshot taken while collection kept
+    writing to the live file, and the next start replaced the live file with
+    it - everything recorded between the snapshot and the restart went into
+    a `.pre_compaction_*` file beside the store and never came back.
+    """
+    if not os.path.exists(live_path):
+        return None
+    live = _db_marks(live_path)
+    copy = _db_marks(copy_path)
+    for table, _col in _MARK_TABLES:
+        if int(live.get(table, 0)) > int(copy.get(table, 0)):
+            return ("the live database has newer %s than the copy (%d > %d)"
+                    % (table, live.get(table, 0), copy.get(table, 0)))
+    return None
+
+
+def compact_at_boot(db_path: str) -> Optional[str]:
+    """Build the compacted copy NOW, with nothing writing - the operator (or
+    auto-compact) asked for it with a `.compact_requested` marker. Returns the
+    note, or None when there was nothing to do. The swap loop that follows
+    applies the fresh `.compacted` copy, which cannot be behind."""
+    marker = db_path + COMPACT_REQUEST_SUFFIX
+    if not os.path.exists(marker) or not os.path.exists(db_path):
+        return None
+    target = db_path + ".compacted"
+    size = os.path.getsize(db_path)
+    try:
+        usage = shutil.disk_usage(os.path.dirname(db_path) or ".")
+        if usage.free < size * 1.2:
+            print("[trustnode][retention] compaction requested but only %.1f GB free of the %.1f GB "
+                  "needed - skipped, the request stays" % (usage.free / 1e9, size * 1.2 / 1e9), flush=True)
+            return None
+    except Exception:
+        pass
+    print("[trustnode][retention] compacting the database at start: %.2f GB to copy - the app "
+          "opens when this is done" % (size / 1e9), flush=True)
+    t0 = time.time()
+
+    def _clear_attempt() -> None:
+        # Only this start's own attempt is cleared - never a staged result.
+        for p in (target, target + ".part"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    _clear_attempt()
+    try:
+        con = sqlite3.connect(db_path, timeout=60.0)
+        try:
+            # Set BEFORE the copy so the copy is born incremental: from then on
+            # freed pages are handed back online, a little every minute, and
+            # no further restart is ever needed to keep the file small.
+            con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            con.execute("VACUUM INTO ?", (target + ".part",))
+        finally:
+            con.close()
+        os.replace(target + ".part", target)
+    except Exception as exc:
+        _clear_attempt()
+        print("[trustnode][retention] compaction at start failed: %s" % exc, flush=True)
+        return None
+    try:
+        os.remove(marker)
+    except Exception:
+        pass
+    new_size = os.path.getsize(target)
+    note = ("compaction prepared at start in %.0f s: %.2f GB -> %.2f GB"
+            % (time.time() - t0, size / 1e9, new_size / 1e9))
+    print("[trustnode][retention] " + note, flush=True)
+    return note
+
+
+def merge_newer_safety_copy(db_path: str) -> Optional[str]:
+    """Bring back rows a superseded `.pre_<kind>_*` copy holds beyond the live
+    file - what a stale swap left behind. Historian and log rows are appended
+    by id; nothing in the live file is touched. The copy is renamed
+    `.merged_*` afterwards (kept, never deleted here)."""
+    folder = os.path.dirname(db_path) or "."
+    base = os.path.basename(db_path)
+    try:
+        olds = sorted(n for n in os.listdir(folder) if n.startswith(base + ".pre_"))
+    except Exception:
+        return None
+    if not olds or not os.path.exists(db_path):
+        return None
+    live = _db_marks(db_path)
+    notes: List[str] = []
+    for name in olds:
+        old_path = os.path.join(folder, name)
+        marks = _db_marks(old_path)
+        newer = [t for t in ("historian_readings", "app_logs")
+                 if int(marks.get(t, 0)) > int(live.get(t, 0))]
+        if not newer:
+            continue
+        try:
+            con = sqlite3.connect(db_path, timeout=60.0)
+            try:
+                con.execute("ATTACH DATABASE ? AS old", (old_path,))
+                copied: Dict[str, int] = {}
+                for table in newer:
+                    cols = [r[1] for r in con.execute(f'PRAGMA main.table_info("{table}")')]
+                    old_cols = {r[1] for r in con.execute(f'PRAGMA old.table_info("{table}")')}
+                    cols = [c for c in cols if c in old_cols]
+                    col_list = ", ".join('"%s"' % c for c in cols)
+                    cur = con.execute(
+                        f'INSERT OR IGNORE INTO main."{table}" ({col_list}) '
+                        f'SELECT {col_list} FROM old."{table}" WHERE id > ?',
+                        (int(live.get(table, 0)),))
+                    copied[table] = max(0, int(cur.rowcount or 0))
+                con.commit()
+                con.execute("DETACH DATABASE old")
+            finally:
+                con.close()
+        except Exception as exc:
+            print("[trustnode][retention] could not merge %s back: %s" % (name, exc), flush=True)
+            continue
+        try:
+            os.replace(old_path, old_path.replace(".pre_", ".merged_", 1))
+        except Exception:
+            pass
+        text = "merged %s back from %s" % (", ".join("%d %s" % (n, t) for t, n in copied.items()), name)
+        print("[trustnode][retention] " + text, flush=True)
+        notes.append(text)
+        live = _db_marks(db_path)
+    return "; ".join(notes) if notes else None
+
+
 def apply_pending_db_swap(db_path: str) -> Optional[str]:
     """Called at BOOT, before anything opens the database.
 
@@ -1284,25 +1517,31 @@ def apply_pending_db_swap(db_path: str) -> Optional[str]:
     the app from starting on the existing database.
     """
     note: Optional[str] = None
+    # Whatever a stale swap once left behind comes back FIRST - the proven-
+    # safety-copy sweep below deletes `.pre_` copies, and until 2026-12-08
+    # it did so at the start after the swap, taking the unmerged rows with it.
+    try:
+        merged = merge_newer_safety_copy(db_path)
+        if merged:
+            note = merged
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"[trustnode][retention] safety-copy merge failed: {exc}", flush=True)
     try:
         _drop_proven_safety_copies(db_path)
     except Exception:
         pass            # reclaiming disk must never stop the app from starting
+    try:
+        compact_at_boot(db_path)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"[trustnode][retention] compaction at start failed: {exc}", flush=True)
     try:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         for suffix, kind in ((".restore_pending", "restore"), (".compacted", "compaction")):
             candidate = db_path + suffix
             if not os.path.exists(candidate):
                 continue
-            # Validate before replacing anything.
-            try:
-                probe = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True, timeout=10.0)
-                try:
-                    ok = str((probe.execute("PRAGMA quick_check").fetchone() or ["?"])[0]).lower() == "ok"
-                finally:
-                    probe.close()
-            except Exception:
-                ok = False
+            # Validate before replacing anything - cheaply (see _copy_is_usable).
+            ok = _copy_is_usable(candidate)
             if not ok:
                 try:
                     os.remove(candidate)
@@ -1310,6 +1549,18 @@ def apply_pending_db_swap(db_path: str) -> Optional[str]:
                     pass
                 print(f"[trustnode][retention] pending {kind} discarded — failed integrity check", flush=True)
                 continue
+            # A COPY that is behind the live file must never replace it.
+            # A restore is the operator choosing an older state on purpose.
+            if kind == "compaction":
+                why = _copy_is_behind(candidate, db_path)
+                if why:
+                    try:
+                        os.remove(candidate)
+                    except Exception:
+                        pass
+                    print(f"[trustnode][retention] pending compaction discarded — {why}; "
+                          f"ask for it again and it is done at the next start", flush=True)
+                    continue
             if os.path.exists(db_path):
                 safety = f"{db_path}.pre_{kind}_{stamp}"
                 try:
@@ -1820,7 +2071,7 @@ class RetentionEngine:
                     if (waste.get("free_pct", 0.0) >= need_pct
                             and waste.get("free_gb", 0.0) >= need_gb):
                         summary["notes"].append(
-                            "compacting: %.0f%% of the file (%.1f GB) is free space"
+                            "compaction requested for the next start: %.0f%% of the file (%.1f GB) is free space"
                             % (waste["free_pct"], waste["free_gb"]))
                         summary["compact"] = self.compact()
                     else:
@@ -2643,11 +2894,17 @@ class RetentionEngine:
         """Only does anything when the file was created with auto_vacuum=INCREMENTAL
         (new installs, or after a compaction). On a legacy file this is a no-op and
         the freed pages are reused by new rows instead — the file stops growing."""
+        # 2026-12-08: 2,000 pages a minute (8 MB) could not keep up with a
+        # one-day policy on a 117-tag edge (6.5 GB of deletes a day). Up to
+        # 25,000 pages (100 MB) per tick, and none while the collector is
+        # writing - the pass yields to it like every other background writer.
+        if self._writer_busy():
+            return
         try:
             conn = sqlite3.connect(self.store.db_path, timeout=5.0)
             try:
                 if int(conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0) == 2:
-                    conn.execute("PRAGMA incremental_vacuum(2000)")
+                    conn.execute("PRAGMA incremental_vacuum(25000)")
                     conn.commit()
             finally:
                 conn.close()
@@ -2796,12 +3053,20 @@ class RetentionEngine:
         }
 
     def compact(self) -> Dict[str, Any]:
-        """`VACUUM INTO` a fresh file (online — writers keep running), switch it to
-        incremental auto-vacuum, and stage it for the next start.
+        """Ask for the database to be compacted at the next start.
 
         SQLite never shrinks a file on DELETE; the pages go on a freelist and are
-        reused. That is fine for steady state, but after the first big cleanup a
-        site wants its disk back — this is how."""
+        reused. After the first big cleanup a site wants its disk back.
+
+        2026-12-08: this used to `VACUUM INTO` a copy right here, on the
+        request thread - an hour on a customer's 80 GB file, so the page
+        reported a timeout while the copy went on in the background; and the
+        copy was a SNAPSHOT that the next start swapped in over a live file
+        that had kept collecting, losing everything in between. Now the
+        request is a marker; `compact_at_boot` does the copy at the next start,
+        with nothing writing, and the copy is born auto_vacuum=INCREMENTAL so
+        from then on free pages go back to the disk online, a little every
+        minute, and no restart is ever needed again."""
         src_size = os.path.getsize(self.store.db_path) if os.path.exists(self.store.db_path) else 0
         try:
             usage = shutil.disk_usage(os.path.dirname(self.store.db_path))
@@ -2811,73 +3076,26 @@ class RetentionEngine:
                     f"{src_size * 1.2 / 1e9:.1f} GB, {usage.free / 1e9:.1f} GB free.")}
         except Exception:
             pass
-        target = self.store.db_path + ".compacted"
-
-        # 2026-10-17: this used to delete `target` before every run - so each
-        # tick DESTROYED the compaction the previous tick had staged for the
-        # next start. With a 60s tick and a 44s compaction the file could
-        # never survive long enough to be applied: the database stayed at
-        # 14.87 GB (89% free pages), every tick rebuilt a 1.6 GB copy, and
-        # the process burned a core continuously while collection starved.
-        #
-        # A staged copy is WORK ALREADY DONE. Leave it alone and say so.
-        if os.path.exists(target):
-            try:
-                staged_size = os.path.getsize(target)
-            except Exception:
-                staged_size = 0
-            return {
-                "ok": True, "staged": True, "already_staged": True,
-                "size_before_bytes": src_size, "size_after_bytes": staged_size,
-                "reclaimed_bytes": max(0, src_size - staged_size),
-                "message": ("A compacted copy is already staged (%.2f GB). It is "
-                            "applied the next time TrustNode starts - restart to "
-                            "reclaim the space." % (staged_size / 1e9)),
-            }
-        # Only a half-written attempt is safe to clear.
+        marker = self.store.db_path + COMPACT_REQUEST_SUFFIX
+        waste = self._compact_waste()
         try:
-            if os.path.exists(target + ".part"):
-                os.remove(target + ".part")
-        except Exception:
-            pass
-        t0 = time.time()
-        try:
-            conn = self.store.connect(readonly=True, timeout=60.0)
-            try:
-                conn.execute("VACUUM INTO ?", (target + ".part",))
-            finally:
-                conn.close()
-            post = sqlite3.connect(target + ".part", timeout=60.0)
-            try:
-                post.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                post.execute("VACUUM")          # cheap now: the file is already small
-                post.close()
-            except Exception:
-                try:
-                    post.close()
-                except Exception:
-                    pass
-            os.replace(target + ".part", target)
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"requested_utc": _utc_now_text(), "size_bytes": src_size,
+                                     "free_bytes": int(waste.get("free_gb", 0.0) * 1e9)}))
         except Exception as exc:
-            for stale in (target, target + ".part"):
-                try:
-                    if os.path.exists(stale):
-                        os.remove(stale)
-                except Exception:
-                    pass
-            return {"ok": False, "message": f"Compaction failed: {exc}"}
-        new_size = os.path.getsize(target)
+            return {"ok": False, "message": f"Could not record the request: {exc}"}
         return {
-            "ok": True, "staged": True, "took_s": round(time.time() - t0, 1),
-            "size_before_bytes": src_size, "size_after_bytes": new_size,
-            "reclaimed_bytes": max(0, src_size - new_size),
-            "message": (f"Compacted copy ready — {src_size / 1e9:.2f} GB will become "
-                        f"{new_size / 1e9:.2f} GB. It is applied the next time TrustNode starts."),
+            "ok": True, "requested": True, "size_before_bytes": src_size,
+            "reclaimable_bytes": int(waste.get("free_gb", 0.0) * 1e9),
+            "message": (f"The database will be compacted the next time TrustNode starts "
+                        f"({src_size / 1e9:.2f} GB to copy, about {waste.get('free_gb', 0.0):.1f} GB "
+                        f"handed back). Collection is not interrupted until then; that start "
+                        f"takes longer and says so."),
         }
 
     def cancel_compaction(self) -> Dict[str, Any]:
         removed = False
-        for suffix in (".compacted", ".compacted.part"):
+        for suffix in (COMPACT_REQUEST_SUFFIX, ".compacted", ".compacted.part"):
             p = self.store.db_path + suffix
             try:
                 if os.path.exists(p):
@@ -2969,6 +3187,7 @@ class RetentionEngine:
             "activity": list(reversed(self._activity[-25:])),
             "pending_restore": self.backups.pending_restore(),
             "pending_compaction": os.path.exists(self.store.db_path + ".compacted"),
+            "compaction_requested": os.path.exists(self.store.db_path + COMPACT_REQUEST_SUFFIX),
             "last_tick": {k: v for k, v in (self._last_tick or {}).items()
                           if k in ("reason", "started_utc", "finished_utc", "took_s", "notes")},
         }

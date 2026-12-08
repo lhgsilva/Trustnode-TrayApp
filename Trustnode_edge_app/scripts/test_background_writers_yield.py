@@ -146,8 +146,12 @@ def main() -> int:
     except Exception as exc:
         what = type(exc).__name__
     dt = time.perf_counter() - t0
-    check("a direct store write answers within 16 s while the writer is held", dt < 16.0, "%.1fs" % dt)
-    check("  with StoreBusy", what == "StoreBusy", what)
+    # 2026-12-08: configuration lives in trustnode_config.db, so a writer
+    # holding the HISTORY file no longer gates it - the save goes through at
+    # once (it used to be refused with StoreBusy, which was the bounded
+    # alternative to hanging). A hang or a 10 s lock wait still fails here.
+    check("a direct configuration write goes through while the history writer is held",
+          what == "no error" and dt < 2.0, "%s in %.1fs" % (what, dt))
     release.set()
     time.sleep(0.5)
     app_store.upsert_domain_scoped("tenant-cust-bgw|-|edge-b", "devices", [{"id": "b"}], actor="t")

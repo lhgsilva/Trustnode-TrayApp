@@ -159,6 +159,11 @@ class GatewayStatus(BaseModel):
     db_pending_count: int = 0
     collection_blocked: bool = False
     collection_block_reason: str | None = None
+    # 2026-12-08: when the last read cycle COMPLETED, written or not. A
+    # gateway paused by a trigger writes nothing and sends no live points,
+    # and the page judged "no sample or check in 90 s -> the worker may have
+    # died" from the write stamp alone. This is the "check".
+    last_check_utc: str | None = None
     # 2026-08-21 (footer truth): db_write_count/db_last_write_utc above are
     # stamped by the DISTRIBUTION path (extra sinks, cloud record, outbox).
     # When that path wedges they freeze while the local historian keeps

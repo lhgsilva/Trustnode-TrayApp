@@ -335,16 +335,20 @@ def part_http(tmp: str) -> None:
         finally:
             holder.execute("ROLLBACK")
             holder.close()
-        detail = (res or {}).get("detail") if isinstance(res, dict) else str(res)
-        check("the save is refused with a 503", st == 503, f"{st} {str(detail)[:90]}")
-        check("  inside the page's 12 s window", dt < 11.0, f"{dt:.1f}s")
-        check("  in words an operator can act on",
-              "busy" in str(detail).lower() and "not" in str(detail).lower(), str(detail)[:100])
-        check("the delete is refused the same way", st2 == 503 and dt2 < 11.0, f"{st2} in {dt2:.1f}s")
+        # 2026-12-08: the policy lives in trustnode_config.db now, so a
+        # writer holding the HISTORY file no longer gates it - the save and
+        # the delete go through at once (CLAUDE.md 12: "a 2 KB save should
+        # never queue behind a 7 GB table"). Before the split this section
+        # proved the refusal was a clean 503; now it proves there is nothing
+        # to refuse.
+        check("the save goes through while the history file is held", st == 200, f"{st} {str(res)[:90]}")
+        check("  at once, not after a lock wait", dt < 2.0, f"{dt:.1f}s")
+        check("the delete goes through the same way", st2 == 200 and dt2 < 2.0, f"{st2} in {dt2:.1f}s")
         time.sleep(1.0)
         _, st, after = call("GET", P + "/policies", tok)
         names_after = sorted(p.get("name") for p in (after or {}).get("policies") or [])
-        check("  and nothing was changed behind the page's back", names_after == names_before,
+        check("  and the list shows exactly that",
+              "Saved while busy" in names_after and len(names_after) == len(names_before),
               (names_before, names_after))
         dt, st, res = call("PUT", P + "/policies", tok,
                            {"id": "", "name": "Saved after", "raw": {"keep": "3d"},

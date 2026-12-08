@@ -166,6 +166,10 @@ class ReportsStore:
         # database to 503) rather than holding a request thread.
         conn = sqlite3.connect(str(self.db_path), timeout=4.0)
         conn.row_factory = sqlite3.Row
+        # 2026-12-08: report_templates / scheduled_reports live in
+        # trustnode_config.db (config_store); generated_reports stays here.
+        from app.services.config_store import attach_config
+        attach_config(conn, str(self.db_path))
         return conn
 
     def _connect_read(self) -> sqlite3.Connection:
@@ -191,6 +195,8 @@ class ReportsStore:
             # create it. Fall back so a fresh install still answers.
             return self._connect()
         conn.row_factory = sqlite3.Row
+        from app.services.config_store import attach_config
+        attach_config(conn, str(self.db_path))
         return conn
 
     # --- templates ---
@@ -1115,9 +1121,13 @@ class ReportsStore:
         n = 0
         with self._write_lock:
             with self._connect() as conn:
+                # 2026-12-08: only the newest rows can be pending - a pending
+                # row older than an hour already reads as failed. The LIKE
+                # walked every report at boot (34k rows on the dev store).
                 rows = conn.execute(
                     "SELECT id, meta_json FROM generated_reports "
-                    "WHERE meta_json LIKE '%\"render_state\": \"pending\"%'").fetchall()
+                    "WHERE rowid > COALESCE((SELECT MAX(rowid) FROM generated_reports), 0) - 5000 "
+                    "AND meta_json LIKE '%\"render_state\": \"pending\"%'").fetchall()
                 for r in rows:
                     try:
                         meta = json.loads(str(r["meta_json"] or "{}"))

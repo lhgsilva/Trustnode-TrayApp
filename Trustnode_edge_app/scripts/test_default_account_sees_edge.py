@@ -44,6 +44,16 @@ PASS, FAIL = [], []
 EDGE = "tenant-cust-lan"
 
 
+
+def _cfg_conn(path):
+    """2026-12-08: the configuration tables live in trustnode_config.db beside
+    the store; a raw fixture must see them the way the app does."""
+    import sqlite3 as _sq
+    from app.services.config_store import attach_config as _attach
+    c = _sq.connect(path)
+    _attach(c, path)
+    return c
+
 def check(name, ok, detail=""):
     (PASS if ok else FAIL).append(name)
     print("  %-70s %s%s" % (name, "PASS" if ok else "FAIL",
@@ -114,7 +124,7 @@ def main() -> int:
           ov.get("tenant_id") == "default" and len(ov.get("generated") or []) == 0, repr(ov)[:120])
 
     # ---- the boot move ----------------------------------------------------
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     con.execute("INSERT INTO report_templates(id, tenant_id, name, description, definition_json, created_utc, updated_utc, created_by) "
                 "VALUES('seeded-1','default','Seeded Before Activation','', '{}', '2026-11-01', '2026-11-01', 'seed')")
     con.execute("INSERT INTO report_templates(id, tenant_id, name, description, definition_json, created_utc, updated_utc, created_by) "
@@ -130,7 +140,7 @@ def main() -> int:
     check("boot: the default non-admin account moves into the edge", moved_users == ["old-operator"], repr(moved_users))
     check("  the developer admin account is NOT moved",
           (auth_store.get_user("dev-admin") or {}).get("tenant_id") == "default")
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     con.execute("INSERT INTO historian_rollup(resolution_s, tenant_id, gateway_id, tag_name, bucket_ms, n, sum_v) "
                 "VALUES(60, 'default', 'gw1', 'T', 1000, 1, 1.0)")
     con.commit()
@@ -140,7 +150,7 @@ def main() -> int:
     moved = app_store.rehome_default_content(EDGE, batch=1)
     check("boot: a WITHOUT ROWID table (historian_rollup) moves too, at once",
           moved.get("historian_rollup") == 1 and _time.time() - _t0 < 30, "%r in %.0fs" % (moved, _time.time() - _t0))
-    con = sqlite3.connect(os.environ["TRUSTNODE_APP_STORE_PATH"])
+    con = _cfg_conn(os.environ["TRUSTNODE_APP_STORE_PATH"])
     t1 = con.execute("SELECT tenant_id FROM report_templates WHERE id='seeded-1'").fetchone()[0]
     t2 = con.execute("SELECT tenant_id FROM report_templates WHERE id='seeded-2'").fetchone()[0]
     n_same = con.execute("SELECT COUNT(*) FROM report_templates WHERE tenant_id=? AND name='Already Here'", (EDGE,)).fetchone()[0]

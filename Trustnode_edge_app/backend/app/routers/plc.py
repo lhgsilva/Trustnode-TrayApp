@@ -745,6 +745,18 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
                         return True
                     return False
 
+                # 2026-12-08, reported: "I have multiple programs and
+                # routines that were available to be searched and now do
+                # not show any more". The members offered since 2026-12-07
+                # for every element of an array of UDTs were emitted tag by
+                # tag, so on a plant-sized controller they spent the whole
+                # budget on the first controller tags - measured: 40 UDT
+                # arrays [8] x 40 members, 150 program tags -> 16 of the 40
+                # controller tags listed, 0 of the 150 program tags.
+                # Two passes: first every tag the controller has, controller
+                # AND program scoped, with its array elements - exactly what
+                # was listed before; then the members, filling what is left.
+                struct_defs: list[tuple[str, dict, list[int]]] = []
                 for td in tag_defs:
                     if not isinstance(td, dict):
                         continue
@@ -769,31 +781,33 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
                         seen.add(nm); candidates.append(nm)
                         if len(candidates) >= max_tags:
                             break
-                    # A struct also offers its members. The bare name was
-                    # already emitted by _enumerate_indexed_names above and
-                    # it stays - reading the whole UDT at once is still
-                    # legitimate.
-                    #
-                    # 2026-12-07, reported: an ARRAY of UDTs showed Tag[0],
-                    # Tag[1], Tag[2] and nothing under them, so the member
-                    # the operator wanted (Tag[1].Status) could only be
-                    # typed by hand. Each element now offers its members,
-                    # in element order, under the same per-tag bound a
-                    # single UDT has.
-                    if is_struct and len(candidates) < max_tags:
-                        offered = 0
-                        for root in _enumerate_indexed_names(base, dims):
-                            for nm in _expand_struct(root, td):
-                                if nm in seen:
-                                    continue
-                                seen.add(nm); candidates.append(nm)
-                                offered += 1
-                                if offered >= UDT_MAX_MEMBERS or len(candidates) >= max_tags:
-                                    break
-                            if offered >= UDT_MAX_MEMBERS or len(candidates) >= max_tags:
-                                break
+                    if is_struct:
+                        struct_defs.append((base, td, dims))
                     if len(candidates) >= max_tags:
                         break
+                # A struct also offers its members. The bare name was
+                # already emitted above and it stays - reading the whole UDT
+                # at once is still legitimate.
+                #
+                # 2026-12-07, reported: an ARRAY of UDTs showed Tag[0],
+                # Tag[1], Tag[2] and nothing under them, so the member the
+                # operator wanted (Tag[1].Status) could only be typed by
+                # hand. Each element offers its members, in element order,
+                # under the same per-tag bound a single UDT has.
+                for base, td, dims in struct_defs:
+                    if len(candidates) >= max_tags:
+                        break
+                    offered = 0
+                    for root in _enumerate_indexed_names(base, dims):
+                        for nm in _expand_struct(root, td):
+                            if nm in seen:
+                                continue
+                            seen.add(nm); candidates.append(nm)
+                            offered += 1
+                            if offered >= UDT_MAX_MEMBERS or len(candidates) >= max_tags:
+                                break
+                        if offered >= UDT_MAX_MEMBERS or len(candidates) >= max_tags:
+                            break
 
                 if not candidates:
                     return TagDiscoveryResult(

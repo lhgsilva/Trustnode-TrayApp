@@ -38,6 +38,26 @@ import json
 import os
 import shutil
 import sqlite3
+
+
+# 2026-12-08: the configuration tables live in trustnode_config.db beside the
+# store (config_store.config_db_path); a raw fixture must see them the way
+# the app does. Self-contained so it needs no app import.
+def _cfg_conn(path, *a, **k):
+    import os as _os
+    import sqlite3 as _sq
+    c = _sq.connect(path, *a, **k)
+    p = str(path)
+    if p.startswith("file:"):
+        p = p[5:].split("?", 1)[0]
+    folder, name = _os.path.dirname(_os.path.abspath(p)), _os.path.basename(p)
+    cfg = _os.path.join(folder, "trustnode_config.db" if name == "trustnode_app_store.db"
+                        else (name[:-3] if name.lower().endswith(".db") else name) + ".config.db")
+    try:
+        c.execute("ATTACH DATABASE ? AS cfg", (cfg,))
+    except Exception:
+        pass
+    return c
 import subprocess
 import sys
 import tempfile
@@ -77,7 +97,7 @@ def count_docs(db):
     """What the OLD store holds, straight from SQLite."""
     out = {}
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True)
+        con = _cfg_conn("file:%s?mode=ro" % db.replace("\\", "/"), uri=True)
         con.row_factory = sqlite3.Row
         for tbl in ("config_documents", "config_documents_scoped"):
             try:
@@ -238,7 +258,7 @@ def main() -> int:
               "shrunk: %s" % json.dumps(lost))
 
         # This release's own migration.
-        con = sqlite3.connect("file:%s?mode=ro" % store.replace("\\", "/"), uri=True)
+        con = _cfg_conn("file:%s?mode=ro" % store.replace("\\", "/"), uri=True)
         lan_rows = con.execute(
             "SELECT scope_key FROM config_documents_scoped "
             "WHERE domain='lan_sharing'").fetchall()
@@ -263,7 +283,7 @@ def main() -> int:
         if up2:
             stop(proc)
             proc = None
-            con = sqlite3.connect("file:%s?mode=ro" % store.replace("\\", "/"), uri=True)
+            con = _cfg_conn("file:%s?mode=ro" % store.replace("\\", "/"), uri=True)
             again = con.execute(
                 "SELECT COUNT(DISTINCT scope_key) AS n FROM config_documents_scoped "
                 "WHERE domain='lan_sharing'").fetchone()

@@ -63,14 +63,17 @@ print()
 SRC = io.open(os.path.join(ROOT, "backend", "app", "services",
                            "retention_engine.py"), encoding="utf-8").read()
 
-print("[1. a staged compaction is never destroyed]")
-check("compact() returns early when one is already staged",
-      'if os.path.exists(target):' in SRC and '"already_staged": True' in SRC,
-      "it used to os.remove(target) first - deleting work already done")
-check("  only a half-written .part is cleared",
-      'if os.path.exists(target + ".part"):' in SRC)
-check("  and the message tells the operator a restart applies it",
-      "restart to" in SRC.lower() or "next time TrustNode starts" in SRC)
+print("[1. a compaction is work for the next start, never destroyed, never stale]")
+# 2026-12-08: compact() no longer copies on the request thread (an hour on
+# a customer's 80 GB file) - it records a request that compact_at_boot
+# fulfils with nothing writing, so the copy can never be behind the live
+# file. test_compaction_never_loses_data.py drives that path.
+check("compact() records a request for the next start",
+      "COMPACT_REQUEST_SUFFIX" in SRC and '"requested": True' in SRC,
+      "it used to VACUUM INTO on the request thread")
+check("  the start fulfils it", "def compact_at_boot(" in SRC)
+check("  and the message tells the operator the next start does it",
+      "next time TrustNode starts" in SRC)
 
 # The old code deleted `target`; prove that exact line is gone.
 _bad = ('for stale in (target, target + ".part"):\n            try:\n'
