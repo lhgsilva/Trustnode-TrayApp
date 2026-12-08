@@ -585,8 +585,17 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
         paths.extend(f"{ip}/{slot}" for slot in range(1, 7))
 
     last_err = ""
+    from app.services.plc_manager import ab_session_attempt
     for path in paths:
         try:
+            # Discovery opens a full session (tag table and program tags) per
+            # route, one at a time and closed on exit; it counts against the
+            # same per-controller session rate as the workers so a browse can
+            # never add a storm to a controller already at its limit.
+            try:
+                ab_session_attempt(path, "discovery")
+            except RuntimeError as budget_exc:
+                return TagDiscoveryResult(ok=False, tags=[], message=str(budget_exc))
             with LogixDriver(path, init_tags=True, init_program_tags=True) as plc:
                 tag_defs: list[dict] = []
 

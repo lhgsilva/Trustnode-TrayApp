@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
@@ -23,6 +24,74 @@ _GW_LOG = logging.getLogger("trustnode.gateway")
 #: controller that is down is asked twice a minute, not once a second with a
 #: full symbol-table upload each time (customer backend.log, 2026-12-07).
 _AB_BACKOFF_S = (0.0, 2.0, 5.0, 15.0, 30.0)
+#: A failed route's backplane status is asked at most this often per route.
+_AB_ROUTE_DETAIL_TTL_S = 300.0
+
+# ---------------------------------------------------------------- session budget
+# 2026-12-08: the dev controller (1769-L33ER) took a non-recoverable major
+# fault (Type 01 Code 61) after a burst of CIP sessions from a throughput test
+# - four workers connecting at once, each uploading the tag table, plus a
+# second driver forward-opening on top. Its last answers before the fault were
+# "Forward open failed": the connection table was full. A controller's
+# connection budget is small and a plant controller must never be driven
+# there by this edge. Every CIP session this process opens to a controller
+# goes through ONE gate: at most _AB_SESSIONS_PER_MIN new sessions a minute
+# to one host, at most _AB_SESSIONS_MAX_OPEN held open at once. A refusal is
+# a clear error on our side; it never reaches the controller.
+_AB_SESSIONS_PER_MIN = max(2, int(os.environ.get("TRUSTNODE_AB_SESSIONS_PER_MINUTE", "15") or "15"))
+_AB_SESSIONS_MAX_OPEN = max(1, int(os.environ.get("TRUSTNODE_AB_SESSIONS_MAX_OPEN", "8") or "8"))
+_ab_budget_lock = threading.Lock()
+_ab_session_attempts: Dict[str, "deque[float]"] = {}
+_ab_sessions_open: Dict[str, int] = {}
+
+
+def _ab_host(path: str) -> str:
+    return str(path or "").split("/", 1)[0].strip().lower()
+
+
+def ab_session_attempt(path: str, purpose: str = "read") -> None:
+    """Call before opening ANY CIP session to `path`'s controller.
+    Raises RuntimeError, naming the budget, when this process would exceed
+    it. Counts the attempt (a failed open still cost the controller a
+    session)."""
+    host = _ab_host(path)
+    now = time.monotonic()
+    with _ab_budget_lock:
+        dq = _ab_session_attempts.setdefault(host, deque())
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        held = int(_ab_sessions_open.get(host, 0))
+        if held >= _AB_SESSIONS_MAX_OPEN:
+            raise RuntimeError(
+                f"connection budget: {held} sessions already open to {host} from this edge ({purpose} refused). "
+                f"A controller faults when its connection table fills - reduce the gateways polling it."
+            )
+        if len(dq) >= _AB_SESSIONS_PER_MIN:
+            wait = 60.0 - (now - dq[0])
+            raise RuntimeError(
+                f"connection budget: {len(dq)} new sessions to {host} in the last minute ({purpose} refused); "
+                f"next allowed in {int(wait + 0.999)}s"
+            )
+        dq.append(now)
+
+
+def ab_session_opened(path: str) -> None:
+    host = _ab_host(path)
+    with _ab_budget_lock:
+        _ab_sessions_open[host] = int(_ab_sessions_open.get(host, 0)) + 1
+
+
+def ab_session_closed(path: str) -> None:
+    host = _ab_host(path)
+    with _ab_budget_lock:
+        _ab_sessions_open[host] = max(0, int(_ab_sessions_open.get(host, 0)) - 1)
+
+
+def ab_session_budget_reset() -> None:
+    """Tests only."""
+    with _ab_budget_lock:
+        _ab_session_attempts.clear()
+        _ab_sessions_open.clear()
 
 
 def _ab_slot_probe_wanted(route_errors: List[str]) -> bool:
@@ -36,7 +105,7 @@ def _ab_slot_probe_wanted(route_errors: List[str]) -> bool:
     # "Unconnected request timed out" from a busy controller that IS in slot
     # 0 - probing other slots on that would be a wrong diagnosis.
     return any(k in text for k in ("link address", "path destination unknown", "port not available",
-                                   "invalid segment"))
+                                   "invalid segment", "wrong module"))
 
 
 _AB_LIBRARY_NAMES = re.compile(r"pycomm3|pylogix|LogixDriver", re.IGNORECASE)
@@ -1424,6 +1493,10 @@ class GatewayWorker:
                    ("pylogix", self._read_from_allen_bradley_pylogix)]
         if self._ab_driver_pref == "pylogix":
             drivers.reverse()
+        if probing_slot is not None:
+            # One session per probed slot: a probe is itself a burst of
+            # sessions against a controller that is already refusing us.
+            drivers = drivers[:1]
         errors: list[str] = []
         for name, read_fn in drivers:
             try:
@@ -1679,10 +1752,62 @@ class GatewayWorker:
                 # each route failed instead of just the last one (a
                 # later route's "Failed to get PLC info" used to hide
                 # the real "Tag doesn't exist" error from route #1).
-                per_route_errors.append(f"{path}: {exc}")
+                per_route_errors.append(f"{path}: {self._ab_route_detail(path, exc)}")
                 continue
         self._ab_preferred_path = None
         raise RuntimeError("all route attempts failed -> " + " | ".join(per_route_errors))
+
+    def _ab_route_detail(self, path: str, exc: Exception) -> str:
+        """The route's failure with the backplane's own status appended.
+
+        2026-12-08, measured on the dev controller: the driver raises a bare
+        "Failed to get PLC info" for an empty slot and keeps the CIP status
+        ("Wrong module (01, 114)", a customer's "Link address not available
+        (01, 312)") in its own log, which is muted. The identity object is
+        asked over the bare CIP driver so the fault can say the slot is
+        wrong - and the slot probe can key on it.
+
+        ONCE per route per _AB_ROUTE_DETAIL_TTL_S, never per attempt: the
+        same evening the dev controller took a non-recoverable major fault
+        after a burst of sessions from the throughput test. A controller that
+        is already refusing us gets no extra session from this.
+        """
+        text = str(exc)
+        if "failed to get plc info" not in text.lower():
+            return text
+        cache = getattr(self, "_ab_route_detail_cache", None)
+        if cache is None:
+            cache = self._ab_route_detail_cache = {}
+        hit = cache.get(path)
+        if hit and (time.monotonic() - hit[0]) < _AB_ROUTE_DETAIL_TTL_S:
+            return f"{text} ({hit[1]})" if hit[1] else text
+        cache[path] = (time.monotonic(), "")
+        try:
+            from pycomm3 import CIPDriver, ClassCode, Services  # type: ignore
+            ip, _, slot = str(path).partition("/")
+            ab_session_attempt(ip, "backplane probe")
+            drv = CIPDriver(f"{ip}/bp/{(slot or '0').strip()}")
+            try:
+                drv._cfg["socket_timeout"] = 2.0
+            except Exception:
+                pass
+            drv.open()
+            ab_session_opened(ip)
+            try:
+                tag = drv.generic_message(
+                    service=Services.get_attributes_all, class_code=ClassCode.identity_object,
+                    instance=1, connected=False, unconnected_send=True, route_path=True,
+                    name="ab-route-probe",
+                )
+            finally:
+                drv.close()
+                ab_session_closed(ip)
+            if getattr(tag, "error", None):
+                cache[path] = (time.monotonic(), str(tag.error))
+                return f"{text} ({tag.error})"
+        except Exception:  # noqa: BLE001
+            pass
+        return text
 
     def _read_from_allen_bradley_pylogix(self, candidate_paths: List[str], tags: List[str]) -> List[GatewayReading]:
         try:
@@ -2783,6 +2908,7 @@ class GatewayWorker:
                     want_program_tags = False
                 else:
                     self._ab_skip_program_tags = False  # give the full init another chance
+            ab_session_attempt(path, "read")
             plc = logix_driver_cls(path, init_tags=True, init_program_tags=want_program_tags)
             # Operator 2026-06-24: write directly to _cfg["socket_timeout"]
             # BEFORE plc.open(). pycomm3 1.2.14 reads this key when it
@@ -2824,6 +2950,7 @@ class GatewayWorker:
                         plc.close()
                     except Exception:
                         pass
+                    ab_session_attempt(path, "read")
                     plc = logix_driver_cls(path, init_tags=True, init_program_tags=False)
                     try:
                         plc._cfg["socket_timeout"] = float(
@@ -2861,6 +2988,7 @@ class GatewayWorker:
                 )
             except Exception:
                 pass
+            ab_session_opened(path)
             self._ab_pycomm3_client = plc
             self._ab_pycomm3_path = path
             return plc
@@ -2871,6 +2999,7 @@ class GatewayWorker:
                 self._ab_pycomm3_client.close()
             except Exception:
                 pass
+            ab_session_closed(self._ab_pycomm3_path or "")
         self._ab_pycomm3_client = None
         self._ab_pycomm3_path = None
 
@@ -2878,9 +3007,13 @@ class GatewayWorker:
         if self._ab_pylogix_client is not None and self._ab_pylogix_ip == ip and self._ab_pylogix_slot == slot:
             return self._ab_pylogix_client
         self._close_ab_pylogix_client()
+        # The client connects on its first Read; the session is counted from
+        # here so the budget sees it before the controller does.
+        ab_session_attempt(ip, "read")
         comm = plc_cls()
         comm.IPAddress = ip
         comm.ProcessorSlot = int(slot)
+        ab_session_opened(ip)
         self._ab_pylogix_client = comm
         self._ab_pylogix_ip = ip
         self._ab_pylogix_slot = int(slot)
@@ -2892,6 +3025,7 @@ class GatewayWorker:
                 self._ab_pylogix_client.Close()
             except Exception:
                 pass
+            ab_session_closed(self._ab_pylogix_ip or "")
         self._ab_pylogix_client = None
         self._ab_pylogix_ip = None
         self._ab_pylogix_slot = None

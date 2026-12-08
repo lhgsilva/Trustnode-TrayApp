@@ -872,3 +872,32 @@ historian freshness p95 0.51 s, 0 of 293 samples stale, boot health 200 at
 4.0 s, zero boot failures. The simulated controller connected on its first
 route; the new paths were exercised by the fakes in the guards, not by a
 chassis with the CPU in slot 2 — that proof waits for the customer's log.
+
+### Same night: the dev controller faulted, and it was my test
+
+The "simulator" at 192.168.10.240 is a 1769-L33ER. A throughput test (four
+workers connecting at once, each uploading the tag table and reading 200
+tags a second, then a second driver forward-opening 200-tag reads on top of
+the live gateway) filled its connection table - its last answers were
+"Forward open failed" - and it took a Type 01 Code 61 non-recoverable
+major fault. A plant controller must never be driven there by this edge.
+
+- **Every CIP session this process opens goes through one gate**
+  (`ab_session_attempt` / `ab_session_opened` / `ab_session_closed` in
+  `plc_manager.py`): at most `TRUSTNODE_AB_SESSIONS_PER_MINUTE` (15) new
+  sessions a minute to one host and `TRUSTNODE_AB_SESSIONS_MAX_OPEN` (8)
+  held open, counted at the worker's two drivers, the backplane status
+  probe and discovery. A refusal is a clear error on our side that names
+  the host and the wait; it never reaches the controller. The customer
+  log's two reconnects a second for hours is exactly the storm this stops.
+- The slot probe tries ONE driver per slot; the backplane status is asked
+  once per route per 5 minutes, never per attempt.
+- **Never run a load test against a controller somebody is using**, and a
+  throughput figure is a ceiling, not a recommendation: 800 tags/s over
+  four gateways read in 195-281 ms per cycle on the L33ER - and that burst
+  is what faulted it. `test_ab_fault_path.py` sections 9-10.
+
+Results (gate on the running 22:17 UTC build, 150 source checks, 10 min):
+delivery 195.3%, cadence p50 0.501 s / max 0.8 s, holes 0, freshness p95
+0.51 s, 0 of 292 stale, boot health 200 at 4.5 s, CPU p50 0% / max 3% (the
+earlier run's 59% was the gate's own report and surface load, not the app).

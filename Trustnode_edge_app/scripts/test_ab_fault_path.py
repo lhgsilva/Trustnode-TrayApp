@@ -243,8 +243,17 @@ def main() -> int:
 
     # ------------------------------------------------ 7: the CPU is in slot 2
     print("\nthe controller is in slot 2, not slot 0 or 1 (2026-12-08 customer log)")
+    want_probe = plc_manager._ab_slot_probe_wanted
+    check("a wrong slot is recognised in the customer's wording",
+          want_probe(["192.168.0.1: Failed to get PLC info (Connection failure (see extended status) - "
+                      "Link address not available  (01, 312))"]))
+    check("  and in the simulator's", want_probe(["x: Failed to get PLC info (Connection failure (see extended "
+                                                 "status) - Wrong module  (01, 114))"]))
+    check("  a busy controller's timeout is NOT one",
+          not want_probe(["x: Connection failure (see extended status) - Unconnected request timed out  (01, 204)"]))
     sys.modules["pylogix"] = _pl                       # pylogix fails on every slot too
     try:
+        plc_manager.ab_session_budget_reset()
         reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=WRONG_SLOT, ok_paths={"192.168.0.1/2"})
         captured.truncate(0); captured.seek(0)
         w = make_worker(["Trustnode.Status"])
@@ -274,6 +283,7 @@ def main() -> int:
               err or "%d -> %d connects, last %s" % (built, len(FakeLogix.instances), FakeLogix.instances[-1].path))
 
         print("\nno slot of the chassis holds a controller")
+        plc_manager.ab_session_budget_reset()
         reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=WRONG_SLOT)
         w = make_worker(["Trustnode.Status"])
         errors = []
@@ -292,6 +302,7 @@ def main() -> int:
         _ok = types.ModuleType("pylogix")
         _ok.PLC = FakePylogixOK
         sys.modules["pylogix"] = _ok
+        plc_manager.ab_session_budget_reset()
         reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=WRONG_SLOT)
         captured.truncate(0); captured.seek(0)
         w = make_worker(["Trustnode.Status", "SimREAL[3]"])
@@ -309,6 +320,100 @@ def main() -> int:
               "%d -> %d connects, %d reads" % (built, len(FakeLogix.instances), len(FakePylogixOK.read_calls)))
         check("  no fault is shown while data flows", w._ab_last_error == "" and w._ab_fail_count == 0,
               w._ab_last_error)
+
+        # -------------------------------------------- 9: the backplane is asked once
+        print("\nthe driver says only 'Failed to get PLC info' (a real controller's wording)")
+
+        class FakeCIP:
+            opened: list = []
+
+            def __init__(self, path):
+                self.path = path
+                self._cfg = {}
+
+            def open(self):
+                FakeCIP.opened.append(self.path)
+
+            def generic_message(self, **kw):
+                return SimpleNamespace(error="Connection failure (see extended status) - Wrong module  (01, 114)")
+
+            def close(self):
+                pass
+
+        _pycomm3.CIPDriver = FakeCIP
+        _pycomm3.Services = SimpleNamespace(get_attributes_all=1)
+        _pycomm3.ClassCode = SimpleNamespace(identity_object=1)
+        sys.modules["pylogix"] = _pl                               # fails on every slot
+        plc_manager.ab_session_budget_reset()
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=RuntimeError("Failed to get PLC info"))
+        w = make_worker(["Trustnode.Status"])
+        errors = []
+        for second in range(30):
+            clock["now"] = 3000.0 + second
+            _, err = read_or_error(w)
+            errors.append(err or "")
+        check("the fault carries the backplane's status", "Wrong module" in errors[0], errors[0][:200])
+        check("  and the slot probe starts from it", "trying slot 2" in errors[0], errors[0][:200])
+        check("the backplane is asked once per route, not per attempt",
+              len(FakeCIP.opened) <= 8, "%d identity probes in 30 s: %s" % (len(FakeCIP.opened), FakeCIP.opened[:8]))
+        del _pycomm3.CIPDriver
+
+        # -------------------------------------------- 10: the controller's connection budget
+        print("\nthe dev controller faulted after a burst of sessions (2026-12-08): the budget")
+        sys.modules["pylogix"] = None  # type: ignore[assignment]
+        plc_manager.ab_session_budget_reset()
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO, open_error=ConnectionError("[Errno 10061] connection refused"))
+        w = make_worker(["Trustnode.Status"])
+        clock["now"] = 5000.0
+        refused = ""
+        for _ in range(40):                       # a reconnect storm, no backoff in the way
+            try:
+                w._ensure_ab_pycomm3_client("192.168.0.1", FakeLogix)
+            except Exception as exc:              # noqa: BLE001
+                if "connection budget" in str(exc):
+                    refused = str(exc)
+        check("a storm of reconnects is stopped before the controller sees it",
+              0 < len(FakeLogix.instances) <= plc_manager._AB_SESSIONS_PER_MIN,
+              "%d sessions attempted in one minute" % len(FakeLogix.instances))
+        check("  with a reason that names the host and the wait",
+              "192.168.0.1" in refused and "next allowed in" in refused, refused[:200])
+        clock["now"] = 5061.0
+        n = len(FakeLogix.instances)
+        try:
+            w._ensure_ab_pycomm3_client("192.168.0.1", FakeLogix)
+        except Exception:                          # noqa: BLE001
+            pass
+        check("  a minute later one more is allowed", len(FakeLogix.instances) == n + 1)
+
+        plc_manager.ab_session_budget_reset()
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO)
+        clock["now"] = 6000.0
+        workers = [make_worker(["Trustnode.Status"]) for _ in range(plc_manager._AB_SESSIONS_MAX_OPEN + 1)]
+        held, refused = 0, ""
+        for i, wk in enumerate(workers):
+            clock["now"] = 6000.0 + i * 10          # spread so the per-minute rate is not what refuses
+            if i == plc_manager._AB_SESSIONS_PER_MIN:
+                clock["now"] += 60
+            try:
+                wk._ensure_ab_pycomm3_client("192.168.0.1", FakeLogix)
+                held += 1
+            except Exception as exc:               # noqa: BLE001
+                refused = str(exc)
+        check("sessions held open to one controller are capped",
+              held == plc_manager._AB_SESSIONS_MAX_OPEN and "sessions already open" in refused,
+              "%d held; %s" % (held, refused[:160]))
+        workers[0]._close_ab_pycomm3_client()
+        clock["now"] += 120
+        try:
+            workers[-1]._ensure_ab_pycomm3_client("192.168.0.1", FakeLogix)
+            freed = True
+        except Exception:                          # noqa: BLE001
+            freed = False
+        check("  closing one frees a slot", freed)
+        check("discovery goes through the same gate",
+              "ab_session_attempt(path, \"discovery\")" in
+              io.open(os.path.join(ROOT, "backend", "app", "routers", "plc.py"), encoding="utf-8").read())
+        plc_manager.ab_session_budget_reset()
     finally:
         sys.modules["pylogix"] = None  # type: ignore[assignment]
 
