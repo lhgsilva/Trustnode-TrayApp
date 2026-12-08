@@ -20,6 +20,13 @@ for _ in range(60):
     try: urllib.request.urlopen(API + "/api/health", timeout=3).read(); break
     except Exception: time.sleep(2)
 
+def own(listing):
+    """The policies this test made. A new store also carries the one-week
+    installation default (2026-12-07), which is not this test's to count."""
+    return [p for p in (listing or {}).get("policies") or []
+            if p.get("id") != "pol-default-week"]
+
+
 def call(method, path, token=None, body=None, timeout=300):
     h = {"Content-Type": "application/json"}
     if token: h["Authorization"] = "Bearer " + token
@@ -78,8 +85,7 @@ pid = pol.get("id") or ""
 check("saved policy has an id", bool(pid), pid)
 
 _, st, lst = call("GET", "/api/app-store/retention/v2/policies", admin)
-check("policy appears in the list", len((lst or {}).get("policies") or []) == 1,
-      len((lst or {}).get("policies") or []))
+check("policy appears in the list", len(own(lst)) == 1, len(own(lst)))
 _, st, stt = call("GET", "/api/app-store/retention/v2/status", admin)
 active = ((stt or {}).get("status") or {}).get("policy")
 check("policy shows as ACTIVE in status", bool(active), active)
@@ -150,8 +156,7 @@ _, st, lst2 = call("GET", "/api/app-store/retention/v2/policies", admin)
 got = next((p for p in (lst2 or {}).get("policies") or [] if p.get("id") == pid), {})
 check("the edit persisted (raw keep 2d -> 7d)", (got.get("raw") or {}).get("keep") == "7d",
       (got.get("raw") or {}).get("keep"))
-check("editing did NOT create a duplicate", len((lst2 or {}).get("policies") or []) == 1,
-      len((lst2 or {}).get("policies") or []))
+check("editing did NOT create a duplicate", len(own(lst2)) == 1, len(own(lst2)))
 
 _, st, _d = call("POST", "/api/app-store/retention/v2/deactivate", admin, {})
 check("policy can be deactivated", st == 200, f"status={st}")
@@ -174,8 +179,7 @@ call("POST", "/api/app-store/retention/v2/deactivate", admin, {})
 _, st, _x = call("DELETE", f"/api/app-store/retention/v2/policies/{pid}", admin)
 check("policy can be deleted once deactivated", st in (200, 204), f"status={st}")
 _, st, lst3 = call("GET", "/api/app-store/retention/v2/policies", admin)
-check("deleted policy is gone", len((lst3 or {}).get("policies") or []) == 0,
-      len((lst3 or {}).get("policies") or []))
+check("deleted policy is gone", len(own(lst3)) == 0, len(own(lst3)))
 
 # every preset must survive the same round trip
 for pre in presets:

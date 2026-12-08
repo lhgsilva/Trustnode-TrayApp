@@ -26318,11 +26318,25 @@ const getGatewayHealth = (gateway) => {
                         {databaseInspector?.db_exists ? "YES" : "NO"}
                       </span>
                     </span>
-                    <span className="db-cell">{Number(databaseInspector?.db_size_bytes || 0).toLocaleString()} bytes</span>
+                    <span className="db-cell" title={`${Number(databaseInspector?.db_size_bytes || 0).toLocaleString()} bytes - every local database file, listed below`}>{formatBytes(Number(databaseInspector?.db_size_bytes || 0))}</span>
                     <span className="db-cell">{databaseInspector?.table_count ?? 0}</span>
                     <span className="db-cell">{Array.isArray(databaseInspector?.config_domains_preview) ? databaseInspector.config_domains_preview.length : 0}</span>
                   </div>
                 </div>
+                {/* 2026-12-07: the size above is the SUM of these. It used to be
+                    the first file alone, which left out the telemetry file and
+                    the write-ahead logs - most of the disk on a busy edge. */}
+                {Array.isArray(databaseInspector?.db_files) && databaseInspector.db_files.length ? (
+                  <div className="table db-overview-table" style={{ marginTop: 10 }}>
+                    <div className="thead"><span>Local database file</span><span>Size</span></div>
+                    {databaseInspector.db_files.map((f) => (
+                      <div className="trow" key={f.path}>
+                        <span className="db-cell" title={f.path}>{f.label}</span>
+                        <span className="db-cell" title={`${Number(f.size_bytes || 0).toLocaleString()} bytes`}>{formatBytes(Number(f.size_bytes || 0))}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
                 {databaseInspectorError ? <div className="error" style={{ marginTop: 10 }}>{databaseInspectorError}</div> : null}
               </section>
               <section className="card">
@@ -26362,7 +26376,12 @@ const getGatewayHealth = (gateway) => {
                   {(databaseInspector?.tables || []).map((t) => (
                     <div key={`tbl-${t.name}`} className="trow">
                       <span className="db-cell">{t.name}</span>
-                      <span className="db-cell">{t.rows}</span>
+                      <span
+                        className="db-cell"
+                        title={t.rows == null ? "Too large to count while the page waits" : (t.rows_estimated ? "Approximate: counted by id range, not row by row" : "")}
+                      >
+                        {t.rows == null ? "—" : (t.rows_estimated ? `≈ ${t.rows}` : t.rows)}
+                      </span>
                     </div>
                   ))}
                   {!databaseInspector?.tables?.length ? (

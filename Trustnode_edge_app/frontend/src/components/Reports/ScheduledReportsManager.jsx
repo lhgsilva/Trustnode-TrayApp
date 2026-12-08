@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState, useRef } from "react";
+import { useOkNote } from "./okNote.jsx";
 import {
   deleteGeneratedReport,
   deleteScheduledReport,
@@ -629,6 +630,7 @@ export function ScheduledReportsManager({
   };
   const [recipientsInput, setRecipientsInput] = useState("");
   const [busy, setBusy] = useState("");
+  const [okNote, flashOk] = useOkNote();
   const [filterScheduleId, setFilterScheduleId] = useState("");
   // Live "any PLC gateway currently collecting?" flag. Refreshed alongside the
   // schedule list so the "Only when running" checkbox shows live state.
@@ -821,7 +823,7 @@ export function ScheduledReportsManager({
       const saved = res?.schedule;
       if (saved) loadSchedule(saved);
       await refreshFresh();
-      onNotify({ type: "success", message: "Schedule saved" });
+      flashOk("Schedule saved");
     } catch (e) {
       onNotify({ type: "error", message: `Save failed: ${e?.message || e}` });
     }
@@ -855,7 +857,7 @@ export function ScheduledReportsManager({
       const saved = res?.schedule;
       if (saved) loadSchedule(saved);
       await refreshFresh();
-      onNotify({ type: "success", message: `Duplicated as "${name}" - it is saved disabled; enable it when it is ready.` });
+      flashOk(`Duplicated as "${name}" - it is saved disabled; enable it when it is ready.`);
     } catch (e) {
       onNotify({ type: "error", message: `Duplicate failed: ${e?.message || e}` });
     }
@@ -870,7 +872,7 @@ export function ScheduledReportsManager({
       await deleteScheduledReport(draft.id);
       handleNewSchedule();
       await refreshFresh();
-      onNotify({ type: "success", message: "Schedule deleted" });
+      flashOk("Schedule deleted");
     } catch (e) {
       onNotify({ type: "error", message: `Delete failed: ${e?.message || e}` });
     }
@@ -886,10 +888,7 @@ export function ScheduledReportsManager({
     try {
       const res = await runScheduledReport(draft.id, emailSettings, { force });
       await refreshFresh();
-      onNotify({
-        type: "success",
-        message: `Report generated. ${res?.email?.message ? `Email: ${res.email.message}` : ""}`,
-      });
+      flashOk(`Report generated. ${res?.email?.message ? `Email: ${res.email.message}` : ""}`);
     } catch (e) {
       if (e?.code === "GATEWAY_REQUIRED") {
         const proceed = window.confirm(
@@ -973,7 +972,7 @@ export function ScheduledReportsManager({
   const handleRegenerateGenerated = (g) => withRowBusy(g.id, "regen", async () => {
     try {
       await regenerateGeneratedReport(g.id);
-      onNotify({ type: "info", message: `Regenerating "${g.file_name || g.template_name || g.id}" - the row updates when the PDF lands.` });
+      flashOk(`Regenerating "${g.file_name || g.template_name || g.id}" - the row updates when the PDF lands.`);
       refreshFresh();   // not awaited: the row's pending poll picks it up
     } catch (e) {
       onNotify({ type: "error", message: `Regenerate failed: ${e?.message || e}` });
@@ -1038,7 +1037,7 @@ export function ScheduledReportsManager({
         attachCsv: !!emailDialog.csv,
         attachTxt: !!emailDialog.txt,
       });
-      if (res?.ok) onNotify({ type: "success", message: `Email sent: ${res.message || ""}` });
+      if (res?.ok) flashOk(`Email sent: ${res.message || ""}`);
       else onNotify({ type: "error", message: `Email failed: ${res?.message || "Unknown error"}` });
       await refreshFresh();
       setEmailDialog(null);
@@ -1150,7 +1149,7 @@ export function ScheduledReportsManager({
       await saveAppStoreDomain("app_settings",
         { ...current, report_columns: next }, "reports-columns");
       setGlobalColumns(next);
-      onNotify?.({ type: "success", message: "Report columns saved." });
+      flashOk("Report columns saved.");
     } catch (err) {
       onNotify?.({ type: "error", message: `Columns could not be saved: ${String(err?.message || err)}` });
     } finally {
@@ -1185,6 +1184,7 @@ export function ScheduledReportsManager({
 
   return (
     <div className="scheduled-reports-page">
+      {okNote}
       {loadState.failures > 0 ? (
         <div className={`status ${loadState.failures >= 4 ? "error" : "warn"}`} style={{ marginBottom: 8 }}>
           {loadState.failures >= 4

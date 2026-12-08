@@ -52,6 +52,9 @@ class PolicyIn(BaseModel):
     tiers: List[Dict[str, Any]] = Field(default_factory=list)
     text_tags: Dict[str, Any] = Field(default_factory=dict)
     maintenance: Dict[str, Any] = Field(default_factory=dict)
+    # 2026-12-07: this field was missing, so "Also delete old data from the
+    # cloud database" was dropped on the way in and every save stored it OFF.
+    cloud: Dict[str, Any] = Field(default_factory=dict)
     other_data: Dict[str, Any] = Field(default_factory=dict)
     backups: Dict[str, Any] = Field(default_factory=dict)
     activate: bool = False
@@ -105,10 +108,15 @@ def retention_storage() -> dict:
             page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
             page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
             freelist = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-            hist_rows = int(conn.execute(
-                "SELECT COUNT(*) FROM historian_readings").fetchone()[0])
-            span = conn.execute(
-                "SELECT MIN(ts_utc), MAX(ts_utc) FROM historian_readings").fetchone()
+            # 2026-12-07: COUNT(*) and MIN/MAX(ts_utc) walked the whole table
+            # (1.7 s and 4.0 s on 15M rows; minutes at a customer's 95M). Four
+            # seeks by id instead: the span over-counts only by pruned rows.
+            hist_hi = conn.execute("SELECT MAX(id) FROM historian_readings").fetchone()[0]
+            hist_lo = conn.execute("SELECT MIN(id) FROM historian_readings").fetchone()[0]
+            hist_rows = (int(hist_hi) - int(hist_lo) + 1) if (hist_hi is not None and hist_lo is not None) else 0
+            first = conn.execute("SELECT ts_utc FROM historian_readings ORDER BY id LIMIT 1").fetchone()
+            last = conn.execute("SELECT ts_utc FROM historian_readings ORDER BY id DESC LIMIT 1").fetchone()
+            span = ((first[0] if first else ""), (last[0] if last else ""))
         dead = freelist * page_size
         out["local"] = {
             "path": path,
@@ -117,6 +125,7 @@ def retention_storage() -> dict:
             "dead_bytes": dead,
             "dead_pct": round((freelist / float(page_count)) * 100.0, 1) if page_count else 0.0,
             "historian_rows": hist_rows,
+            "historian_rows_estimated": True,
             "oldest": (span[0] if span else "") or "",
             "newest": (span[1] if span else "") or "",
             # What a compact would hand back right now.
@@ -142,8 +151,11 @@ def retention_storage() -> dict:
                     "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                     "WHERE n.nspname = :s AND c.relkind = 'r' "
                     "ORDER BY 2 DESC LIMIT 10"), {"s": schema}).fetchall()
-                hist = int(c.execute(text(
-                    'SELECT COUNT(*) FROM "%s"."historian_readings"' % schema)).scalar() or 0)
+                # The planner's estimate, not a sequential scan of the table.
+                hist = max(0, int(c.execute(text(
+                    "SELECT COALESCE(c.reltuples, 0)::bigint FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = :s AND c.relname = 'historian_readings'"), {"s": schema}).scalar() or 0))
             out["cloud"] = {
                 "configured": True,
                 "name": str(cloud.get("name") or ""),
@@ -489,7 +501,11 @@ def _purge_local(spec: Dict[str, str], tenant: str, before: str,
         if tscol == "bucket_ms":
             import datetime as _dt
             try:
-                cut = int(_dt.datetime.fromisoformat(before).timestamp() * 1000)
+                when = _dt.datetime.fromisoformat(before.replace("Z", "+00:00"))
+                if when.tzinfo is None:
+                    # before_utc is UTC; read naive, it was taken as local time.
+                    when = when.replace(tzinfo=_dt.timezone.utc)
+                cut = int(when.timestamp() * 1000)
             except Exception:
                 return 0
             where, args = "bucket_ms < ?", [cut]
@@ -502,17 +518,35 @@ def _purge_local(spec: Dict[str, str], tenant: str, before: str,
                              args).fetchone()[0] or 0)
         if dry_run or not n:
             return n
+        # 2026-12-07: historian_rollup is WITHOUT ROWID, so "rowid IN (...)"
+        # failed with "no such column: rowid" - the preview counted the rows
+        # and the delete then answered 500. Such a table is addressed by its
+        # primary key instead.
+        try:
+            conn.execute("SELECT rowid FROM [%s] LIMIT 0" % table)
+            key = "rowid"
+        except sqlite3.OperationalError:
+            pk = [r[1] for r in sorted(
+                (r for r in conn.execute("PRAGMA table_info([%s])" % table) if r[5]),
+                key=lambda r: r[5])]
+            if not pk:
+                return 0
+            key = "(%s)" % ", ".join("[%s]" % c for c in pk)
+        pick = key[1:-1] if key.startswith("(") else key
         # Paced: a large purge must not hold a write lock for minutes with
-        # collection queued behind it.
+        # collection queued behind it. Each batch is its own transaction, and
+        # the pause after it is at least as long as the batch held the lock.
         removed = 0
         while True:
+            t0 = time.time()
             cur = conn.execute(
-                "DELETE FROM [%s] WHERE rowid IN (SELECT rowid FROM [%s] "
-                "WHERE %s LIMIT 5000)" % (table, table, where), args)
+                "DELETE FROM [%s] WHERE %s IN (SELECT %s FROM [%s] "
+                "WHERE %s LIMIT 5000)" % (table, key, pick, table, where), args)
             got = max(0, int(cur.rowcount or 0))
             if not got:
                 break
             removed += got
+            time.sleep(max(0.05, min(1.0, time.time() - t0)))
         return removed
     finally:
         conn.close()
@@ -631,10 +665,16 @@ def purge_data(payload: PurgeIn, request: Request) -> Dict[str, Any]:
     for name in targets:
         spec = _PURGE_TARGETS[name]
         entry: Dict[str, Any] = {}
-        if scope in ("local", "both"):
-            entry["local"] = _purge_local(spec, tenant, before, dry)
-        if scope in ("cloud", "both"):
-            entry["cloud"] = _purge_cloud(spec, tenant, before, dry)
+        # Each target answers for itself: the ones before a failure have
+        # already been deleted, and a bare 500 hid that from the operator.
+        try:
+            if scope in ("local", "both"):
+                entry["local"] = _purge_local(spec, tenant, before, dry)
+            if scope in ("cloud", "both"):
+                entry["cloud"] = _purge_cloud(spec, tenant, before, dry)
+        except Exception as exc:
+            entry["error"] = str(exc)[:300]
+            out["ok"] = False
         out["results"][name] = entry
 
     if not dry:

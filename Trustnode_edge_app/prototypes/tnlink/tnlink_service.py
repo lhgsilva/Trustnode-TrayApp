@@ -61,11 +61,27 @@ def _saved_connections() -> list:
                 "address": str(r.get("address") or ""),
                 "favorite": bool(r.get("favorite")),
                 # Can we reconnect without asking the operator for a code?
-                "can_connect": bool(r.get("next_code")),
+                # A trust key (by ID) or the stored next code both do.
+                "can_connect": bool(r.get("next_code") or r.get("token")),
+                "trusted": bool(r.get("token")),
                 "uses": int(r.get("uses") or 0),
                 "last_utc": float(r.get("last_utc") or 0),
             })
         return out
+    except Exception:
+        return []
+
+
+def _trusted_engineers() -> list:
+    """Plant side: who may come back by ID with nothing to type. The key
+    itself is never shown - only who holds one."""
+    try:
+        import tnlink as _t
+        return [{"unit": str(r.get("unit") or ""),
+                 "host": str(r.get("host") or ""),
+                 "added_utc": float(r.get("added_utc") or 0),
+                 "last_utc": float(r.get("last_utc") or 0)}
+                for r in _t.trusted_units()]
     except Exception:
         return []
 
@@ -84,6 +100,9 @@ class LinkService:
         self._stopping = False
         self._paired = False
         self._tray = None
+        #: 2026-11-04: a plant ID that needs its password before it can be
+        #: reached - the interface asks for it while this is set.
+        self.need_password = ""
 
     # -- state the tray renders -----------------------------------------
     def snapshot(self) -> Dict[str, Any]:
@@ -199,6 +218,9 @@ class LinkService:
             # before someone starts one.
             "link_ms": round(float(getattr(app, "link_ms", 0) or 0), 1),
             "same_lan": list(getattr(app, "same_lan", None) or []),
+            # 2026-12-06: the direct route - which road the session is on,
+            # why, and what the relay cost before the move.
+            **self._route_state(app),
             "unit_id": unit,
             # 2026-10-31, requested: "shows the recent connections and also
             # save them a favorite and rename the connection if needed".
@@ -216,7 +238,39 @@ class LinkService:
                      or (getattr(self.args, "code", "") or ""))
                     if self.role == "server" else "",
             "recent": self._recent(),
+            # 2026-11-04: connect by ID + password.
+            "password_set": self._password_set() if self.role == "server" else False,
+            "trusted": _trusted_engineers() if self.role == "server" else [],
+            "need_password": self.need_password if self.role != "server" else "",
         }
+
+    def _route_state(self, app) -> dict:
+        out = {"route": "", "route_note": "", "relay_ms": 0.0,
+               "route_setting": "auto", "direct_listening": False}
+        try:
+            import tnlink as _t
+            out["route_setting"] = _t.route_setting()
+            if self.role != "server":
+                out["route"] = str(getattr(app, "route", "") or "")
+                out["route_note"] = str(getattr(app, "route_note", "") or "")
+                out["relay_ms"] = round(float(getattr(app, "relay_ms", 0) or 0), 1)
+            elif app is not None:
+                sec = getattr(app, "sec", None)
+                if sec is not None:
+                    out["route"] = ("direct" if getattr(sec, "route", "") == "direct"
+                                    or not getattr(app, "relay", "") else "relay")
+                out["direct_listening"] = getattr(app, "_direct", None) is not None
+                out["route_note"] = str(getattr(app, "_direct_why", "") or "")
+        except Exception:
+            pass
+        return out
+
+    def _password_set(self) -> bool:
+        try:
+            import tnlink as _t
+            return _t.access_password_set()
+        except Exception:
+            return False
 
     # -- remembered plants ----------------------------------------------
     def _recent_path(self) -> str:
@@ -278,6 +332,24 @@ class LinkService:
                         self.app.serve()
                     else:
                         code = str(getattr(a, "code", "") or "").strip()
+                        plant_id = str(getattr(a, "plant_id", "") or "").strip()
+                        if plant_id:
+                            # 2026-11-04: by ID - our trust key, or the
+                            # plant's password for a first contact.
+                            self.app = tnlink.Client("", tnlink.DEFAULT_PORT, "")
+                            self.app.__init_relay__(relay)
+                            self.app.plant_id = plant_id
+                            self.app.password = str(getattr(a, "password", "") or "")
+                            a.password = ""          # not kept in the service
+                            import tnlink_api
+                            tnlink_api.log("connecting to %s by ID ..." % plant_id)
+                            self.app.connect()
+                            self.need_password = ""
+                            tnlink_api.log("paired with the plant", "ok")
+                            self._paired = True
+                            while getattr(self.app, "alive", False) and not self._stopping:
+                                time.sleep(1.0)
+                            return
                         if not code:
                             self.error = "no connection code yet"
                             self._notify("LS-Link",
@@ -311,7 +383,14 @@ class LinkService:
                     unit = str(getattr(self, "_saved_unit", "") or "")
                     msg = str(exc)
                     refused = ("does not match" in msg or "code confirmation" in msg)
-                    if self.role != "server" and isinstance(exc, tnlink.AuthError) and not refused:
+                    if isinstance(exc, tnlink.IdRefused):
+                        # By ID: never touches a stored code. A plant that
+                        # wants its password gets the password field.
+                        self.error = msg
+                        if exc.reason in ("need_password", "not_trusted", "bad_password"):
+                            self.need_password = str(getattr(a, "plant_id", "") or "")
+                        self._notify("LS-Link", msg)
+                    elif self.role != "server" and isinstance(exc, tnlink.AuthError) and not refused:
                         # The relay answered, but not with a pairing: the plant
                         # is not waiting (not running, or still re-dialling),
                         # or someone else holds the room. Not a code problem -
@@ -392,6 +471,13 @@ class LinkService:
         import tnlink
         import tnlink_tray
 
+        def tnlink_api_log(message, kind="info"):
+            try:
+                import tnlink_api
+                tnlink_api.log(message, kind)
+            except Exception:
+                pass
+
         def rename_connection(unit="", name=""):
             """Give a machine the name the operator calls it by."""
             ok = bool(tnlink.rename_connection(str(unit or ""), str(name or "")))
@@ -437,10 +523,81 @@ class LinkService:
             open_interface()
 
         def connect_to(code, label="", unit=""):
+            # 2026-11-04: the one field takes a code OR a plant ID.
+            plant = tnlink.normalise_unit_id(code)
+            if plant:
+                return connect_id(plant, label=label)
             self.args.code = code
+            self.args.plant_id = ""
             self.remember(code)
             self._saved_unit = str(unit or "")
             self._reconnect(label or "the plant")
+
+        def connect_id(plant_id="", password="", label=""):
+            """Reach a plant by its ID: our trust key, else its password."""
+            plant = tnlink.normalise_unit_id(plant_id)
+            if not plant:
+                raise ValueError("that is not a plant ID (TNU-XXXX-XXXX-XXXX)")
+            self.args.plant_id = plant
+            self.args.password = str(password or "")
+            self.args.code = ""
+            self._saved_unit = plant
+            self.need_password = ""
+            self._reconnect(label or plant)
+            return {"ok": True}
+
+        def set_password(password=""):
+            """Plant: the fixed password for unattended access."""
+            ok, why = tnlink.set_access_password(str(password or ""))
+            if not ok:
+                # Returned, not raised: a raise reaches the page as a bare
+                # "500" and the operator never learns what was wrong.
+                return {"ok": False, "error": "password not set - %s" % why}
+            tnlink_api_log("unattended access: password set", "ok")
+            return {"ok": True}
+
+        def set_route(value=""):
+            """Route: 'auto' (direct when on the plant's network) or 'relay'."""
+            if not tnlink.set_route(value):
+                return {"ok": False, "error": "route is 'auto' or 'relay'"}
+            value = tnlink.route_setting()
+            tnlink_api_log("route: %s" % ("always through the relay"
+                                          if value == "relay" else
+                                          "automatic - direct when on the same network"), "ok")
+            # The plant's listener follows the setting. With nobody
+            # connected that is a quiet restart of the waiting; with an
+            # engineer on, their session is left alone and it applies when
+            # the plant next starts waiting.
+            app = self.app
+            if (self.role == "server" and app is not None
+                    and getattr(app, "relay", "")
+                    and getattr(app, "sec", None) is None):
+                threading.Thread(target=self._reconnect, daemon=True).start()
+            return {"ok": True, "route": value}
+
+        def clear_password():
+            tnlink.clear_access_password()
+            tnlink_api_log("unattended access: password removed - new "
+                           "engineers need a code; trusted ones still connect", "ok")
+            return {"ok": True}
+
+        def revoke_engineer(unit=""):
+            """Plant: this engineer needs the password or a code again."""
+            ok = bool(tnlink.forget_trust(str(unit or "")))
+            if ok:
+                tnlink_api_log("revoked %s - it can no longer connect by ID "
+                               "without the password" % unit, "ok")
+                # Revoking the one who is connected right now ends that
+                # session too: the operator meant "not any more".
+                app = self.app
+                pr = getattr(app, "peer", None) or {}
+                if (getattr(app, "sec", None) is not None
+                        and str(pr.get("unit") or "").upper() == str(unit or "").upper()):
+                    try:
+                        app.sec.close()
+                    except Exception:
+                        pass
+            return {"ok": ok}
 
         def connect_saved(unit=""):
             """Reconnect to a machine we have paired with before.
@@ -451,7 +608,23 @@ class LinkService:
             previous pairing, over the encrypted channel, and filed against
             its permanent unit id - so there is nothing for the operator to
             type and nothing anyone else could have overheard.
+
+            2026-11-04: a machine that gave us a trust key is reached by ID
+            first - that key survives the plant restarting or making a new
+            code, which the stored next code does not.
             """
+            try:
+                if (tnlink.trust_token_for(str(unit or ""))
+                        and tnlink.normalise_unit_id(unit)
+                        and str(getattr(self.args, "relay", "") or "")
+                        and not getattr(self.args, "direct", False)):
+                    label = ""
+                    for row in _saved_connections():
+                        if str(row.get("unit") or "").upper() == str(unit or "").upper():
+                            label = str(row.get("label") or "")
+                    return connect_id(unit, label=label)
+            except ValueError:
+                pass
             code = ""
             try:
                 code = tnlink.next_code_for(str(unit or ""))
@@ -748,6 +921,11 @@ class LinkService:
             "change_relay": change_relay,
             "enter_code": enter_code,
             "connect_to": connect_to,
+            "connect_id": connect_id,
+            "set_password": set_password,
+            "set_route": set_route,
+            "clear_password": clear_password,
+            "revoke_engineer": revoke_engineer,
             "open_interface": open_interface,
             "open_in_browser": open_in_browser,
             "stop_sharing": stop_sharing,

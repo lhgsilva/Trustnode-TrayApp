@@ -88,13 +88,16 @@ con.close()
 tc = sqlite3.connect(TELEM)
 tc.executescript("""
 CREATE TABLE telemetry_samples_raw (edge_record_id TEXT PRIMARY KEY,
-  tenant_id TEXT, sample_ts_utc TEXT, tags_json TEXT);
+  tenant_id TEXT, gateway_id TEXT NOT NULL, sample_ts_utc TEXT, tags_json TEXT);
+CREATE INDEX ix_raw_gateway_ts ON telemetry_samples_raw(gateway_id, sample_ts_utc DESC);
 CREATE TABLE ingest_audit_log_local (id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts_utc TEXT NOT NULL, action TEXT);
 """)
+# 2026-12-07: the prune walks the file per gateway through its
+# (gateway_id, sample_ts_utc) index - the shape the real file has.
 for i, ts in enumerate((OLD, NEW)):
-    tc.execute("INSERT INTO telemetry_samples_raw VALUES (?,?,?,?)",
-               ("rec-%d" % i, "t", ts, "{}"))
+    tc.execute("INSERT INTO telemetry_samples_raw VALUES (?,?,?,?,?)",
+               ("rec-%d" % i, "t", "gw-1", ts, "{}"))
     tc.execute("INSERT INTO ingest_audit_log_local (ts_utc,action) VALUES (?,'c')",
                (ts,))
 tc.commit()

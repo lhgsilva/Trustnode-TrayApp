@@ -167,6 +167,13 @@ def _serve_agent(sock, addr, room, rid) -> None:
             sock.sendall(PING)
         sock.sendall(PAIRED)
         r.ready.set()
+        # 2026-11-04: a paired room is no longer "waiting". Left registered,
+        # the plant waiting AGAIN under the same room - its fixed ID room -
+        # was taken for a stale registration and the live session's socket
+        # was closed. Code rooms never hit this only because codes rotate.
+        with _lock:
+            if _rooms.get(room) is r:
+                del _rooms[room]
     except OSError:
         with _lock:
             if _rooms.get(room) is r:

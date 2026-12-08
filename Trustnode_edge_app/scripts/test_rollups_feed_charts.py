@@ -62,6 +62,10 @@ def main() -> int:
     check("  on the read-only connection", "_connect_readonly()" in src
           and "with self._connect() as conn:" not in src)
 
+    # 2026-12-07: a NEW store now starts with the one-week default active.
+    # An existing customer gets it switched off, and that is the shape this
+    # test is about - so switch it off here, as the update does there.
+    retention_engine.store.activate_policy("", "test")
     check("this edge has no retention policy (the customer shape)",
           retention_engine.store.get_active_policy() is None)
 

@@ -109,7 +109,81 @@ def sign(paths) -> None:
         print("  signed: %s" % f)
 
 
+def copy_outputs(paths, dests=None) -> int:
+    """Copy the built exes to the folders the edge build copies to.
+
+    2026-12-07, requested: "make sure that the exe of lslink is also
+    deployed to onedrive folder in same way we have for trustnode pipeline".
+    The destinations are the SAME file the edge build reads
+    (scripts/build_output_paths.txt, through scripts/copy_build_outputs.py),
+    so a destination added there reaches both products and the two can not
+    drift. Same contract too: one timestamp for the run, and a folder that
+    cannot be written (OneDrive signed out) warns and does not fail a build
+    that is otherwise good. Returns the number of copies that failed.
+
+    Also runs alone, on the artefacts already on disk:
+
+        python prototypes/tnlink/build.py --copy-only
+    """
+    print()
+    print("[build copy]")
+    if dests is None:
+        scripts = os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts")
+        try:
+            sys.path.insert(0, scripts)
+            import copy_build_outputs as _cbo
+            from datetime import datetime
+            dests = _cbo.read_destinations(datetime.now(), _cbo.app_version())
+        except Exception as exc:
+            print("  SKIP - could not read the destinations: %s" % exc)
+            return 1
+        finally:
+            if scripts in sys.path:
+                sys.path.remove(scripts)
+    if not dests:
+        print("  no destinations configured in scripts/build_output_paths.txt")
+        return 0
+    files = [f for f in paths if os.path.isfile(f)]
+    for f in paths:
+        if f not in files:
+            print("  not built, skipping: %s" % os.path.basename(f))
+    if not files:
+        print("  nothing to copy - run the build first")
+        return 1
+    failures = 0
+    for dest in dests:
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except Exception as exc:
+            print("  SKIP %s -> %s" % (dest, exc))
+            failures += 1
+            continue
+        for src in files:
+            name = os.path.basename(src)
+            target = os.path.join(dest, name)
+            try:
+                shutil.copy2(src, target)
+                # the copy has to be the whole file, not just a name in a folder
+                if os.path.getsize(target) != os.path.getsize(src):
+                    raise OSError("copied %d of %d bytes"
+                                  % (os.path.getsize(target), os.path.getsize(src)))
+                print("  copied %-16s -> %s (%.1f MB)"
+                      % (name, dest, os.path.getsize(target) / 1048576))
+            except Exception as exc:
+                print("  FAILED %s -> %s: %s" % (name, dest, exc))
+                failures += 1
+    if failures:
+        print("  %d copy operation(s) failed - the build itself is fine" % failures)
+    else:
+        print("  all copies complete")
+    return failures
+
+
 def main() -> int:
+    if "--copy-only" in sys.argv[1:]:
+        return 2 if copy_outputs([os.path.join(DIST, "%s.exe" % n)
+                                  for n, _ in VARIANTS]) else 0
+
     started = time.time() - 1
     if not os.path.isfile(SRC):
         print("FAIL: %s is missing" % SRC)
@@ -246,6 +320,8 @@ def main() -> int:
         print("RESULT: FAIL")
         return 2
     sign([os.path.join(DIST, "%s.exe" % n) for n, _ in VARIANTS])
+    # after signing, so what lands in the shared folder is what ships
+    copy_outputs([os.path.join(DIST, "%s.exe" % n) for n, _ in VARIANTS])
 
     print("RESULT: PASS - %s are in %s"
           % (", ".join("%s.exe" % n for n, _ in VARIANTS), DIST))

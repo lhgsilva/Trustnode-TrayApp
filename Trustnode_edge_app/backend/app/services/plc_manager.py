@@ -17,6 +17,71 @@ from urllib.parse import quote_plus
 # for EVERY stop / error / restart from inside the worker.
 _GW_LOG = logging.getLogger("trustnode.gateway")
 
+#: Wait before the next Allen-Bradley connect after 1, 2, 3, 4, 5+ consecutive
+#: failed cycles. A single dropped read still retries on the next cycle; a
+#: controller that is down is asked twice a minute, not once a second with a
+#: full symbol-table upload each time (customer backend.log, 2026-12-07).
+_AB_BACKOFF_S = (0.0, 2.0, 5.0, 15.0, 30.0)
+
+
+def _ab_controller_spelling(name: str, tag_table: dict, lower_cache: dict):
+    """`name` as the controller spells it, or None when its base tag is not in
+    `tag_table` under any case.
+
+    Logix tag names are case-insensitive; pycomm3 resolves a read against the
+    uploaded table with a plain dict lookup, which is not. So a configured
+    'trustnode.status' has to reach it as 'Trustnode.Status' or it fails with
+    "Tag doesn't exist". Array subscripts and element counts stay attached to
+    their segment, a trailing bit index is kept, and a name that already
+    matches comes back unchanged. `lower_cache` is filled only when a segment
+    does not match exactly, so the common case costs a dict lookup.
+    """
+    text = str(name or "").strip()
+    if not text:
+        return None
+
+    def _split(seg: str):
+        cut = min([i for i in (seg.find("["), seg.find("{")) if i >= 0] or [len(seg)])
+        return seg[:cut], seg[cut:]
+
+    def _find(key: str, table: dict, cache_key):
+        if key in table:
+            return key
+        idx = lower_cache.get(cache_key)
+        if idx is None:
+            idx = {}
+            for k in table:
+                idx.setdefault(str(k).lower(), k)
+            lower_cache[cache_key] = idx
+        return idx.get(key.lower())
+
+    segs = text.split(".")
+    base_n = 2 if (segs[0].lower().startswith("program:") and len(segs) >= 2) else 1
+    base_name, base_sub = _split(".".join(segs[:base_n]))
+    hit = _find(base_name, tag_table, "")
+    if hit is None:
+        return None
+    out = [hit + base_sub]
+    info = tag_table.get(hit) or {}
+    rest = segs[base_n:]
+    for i, seg in enumerate(rest):
+        if seg.isdigit():                       # bit index: Tag.3
+            out.append(seg)
+            continue
+        dt = info.get("data_type") if isinstance(info, dict) else None
+        members = dt.get("internal_tags") if isinstance(dt, dict) else None
+        if not isinstance(members, dict):
+            out.extend(rest[i:])                # not a struct: let the read say so
+            break
+        m_name, m_sub = _split(seg)
+        m_hit = _find(m_name, members, id(members))
+        if m_hit is None:
+            out.extend(rest[i:])                # unknown member: the read reports it per tag
+            break
+        out.append(m_hit + m_sub)
+        info = members.get(m_hit) or {}
+    return ".".join(out)
+
 from app.services import file_sinks as _file_sinks
 from app.models import GatewayConfig, GatewayReading, GatewayStatus
 from app.opcua_utils import resolve_requested_nodes, split_requested_identifiers
@@ -271,6 +336,14 @@ class GatewayWorker:
         # without this they each open a connection and fetch the tag database
         # twice.
         self._ab_connect_lock = threading.Lock()
+        # 2026-12-07, from a customer edge: a controller that failed every
+        # cycle was reconnected every second, each time with a full symbol
+        # table upload. After consecutive failures the next attempt waits
+        # (_AB_BACKOFF_S); one successful cycle resets it. The cause is kept
+        # so a skipped cycle, and a watchdog restart, can still name it.
+        self._ab_fail_count = 0
+        self._ab_backoff_until = 0.0
+        self._ab_last_error = ""
         # One-shot flag so we log boot->first-row latency exactly once.
         self._first_row_logged = False
         # Wall-clock cap on a single read cycle. Above a healthy ~0.15s cycle,
@@ -426,6 +499,9 @@ class GatewayWorker:
         self.db_last_error = None
         self.collection_blocked = False
         self.collection_block_reason = None
+        self._ab_fail_count = 0
+        self._ab_backoff_until = 0.0
+        self._ab_last_error = ""
         self._startup_started_monotonic = time.monotonic()
         # Prime the liveness counter so the supervisor doesn't flag a
         # freshly-started worker as stalled before its first cycle
@@ -1292,18 +1368,32 @@ class GatewayWorker:
         if self._ab_preferred_path:
             candidate_paths = [self._ab_preferred_path] + [p for p in candidate_paths if p != self._ab_preferred_path]
 
+        # After consecutive failures the next connect waits. A skipped cycle
+        # still says what failed and when the next attempt is.
+        remaining = self._ab_backoff_until - time.monotonic()
+        if remaining > 0 and self._ab_last_error:
+            raise RuntimeError(f"{self._ab_last_error} (next attempt in {int(remaining + 0.999)}s)")
+
         # Primary: pycomm3 LogixDriver (ControlLogix/CompactLogix family).
         try:
-            return self._read_from_allen_bradley_pycomm3(candidate_paths, tags)
+            out = self._read_from_allen_bradley_pycomm3(candidate_paths, tags)
         except Exception as pycomm3_exc:
             # Fallback: pylogix works with some AB targets where pycomm3 fails
             # during PLC-info handshake ("Failed to get PLC info").
             try:
-                return self._read_from_allen_bradley_pylogix(candidate_paths, tags)
+                out = self._read_from_allen_bradley_pylogix(candidate_paths, tags)
             except Exception as pylogix_exc:
-                raise RuntimeError(
+                self._ab_fail_count += 1
+                delay = _AB_BACKOFF_S[min(self._ab_fail_count, len(_AB_BACKOFF_S)) - 1]
+                self._ab_backoff_until = time.monotonic() + delay
+                self._ab_last_error = (
                     f"Allen-Bradley read failed. pycomm3='{pycomm3_exc}'; pylogix='{pylogix_exc}'"
-                ) from pylogix_exc
+                )
+                raise RuntimeError(self._ab_last_error) from pylogix_exc
+        self._ab_fail_count = 0
+        self._ab_backoff_until = 0.0
+        self._ab_last_error = ""
+        return out
 
     def _read_from_allen_bradley_pycomm3(self, candidate_paths: List[str], tags: List[str]) -> List[GatewayReading]:
         try:
@@ -1344,6 +1434,21 @@ class GatewayWorker:
                 known_tags = set()
                 if isinstance(getattr(plc, "tags", None), dict):
                     known_tags = {str(k).strip() for k in plc.tags.keys() if str(k).strip()}
+                    if not known_tags:
+                        # 2026-12-07, customer backend.log: the controller
+                        # accepted the connection and answered the symbol
+                        # upload with NOTHING. Every read then failed inside
+                        # pycomm3 - 236 tracebacks a cycle - and this check
+                        # below was skipped because the table was empty. Say
+                        # it once, before any read.
+                        info = getattr(plc, "info", None) or {}
+                        programs = ", ".join(sorted((info.get("programs") or {}).keys())) or "none"
+                        raise RuntimeError(
+                            f"controller {info.get('name') or path} returned no controller-scoped tags "
+                            f"(programs: {programs}); nothing can be read until the tag table uploads - "
+                            f"check the gateway's address and slot, and that the controller is not mid-download"
+                        )
+                send_tags = list(tags)
                 if known_tags:
                     # Compare BASE names (sans [N] subscripts and .members)
                     # against pycomm3's tag dict. The actual read further
@@ -1362,10 +1467,25 @@ class GatewayWorker:
                         if str(t or "").strip().startswith("Program:"):
                             return has_program_tags
                         return True
-                    missing = [
-                        t for t in tags
-                        if _validatable(t) and _tag_base_for_validation(t) not in known_tags
-                    ]
+                    # 2026-12-07: a base name in another case than the
+                    # controller's is resolved to the controller's spelling
+                    # (Logix is case-insensitive, pycomm3's lookup is not) and
+                    # the read is sent in that spelling; the readings keep the
+                    # configured name. A name that already matches is sent
+                    # exactly as configured.
+                    lower_cache: dict = {}
+                    missing: list[str] = []
+                    for i, t in enumerate(tags):
+                        if _tag_base_for_validation(t) in known_tags:
+                            spelled = _ab_controller_spelling(t, plc.tags, lower_cache)
+                        elif _validatable(t):
+                            spelled = _ab_controller_spelling(t, plc.tags, lower_cache)
+                            if spelled is None:
+                                missing.append(t)
+                        else:
+                            spelled = None
+                        if spelled:
+                            send_tags[i] = spelled
                     if missing:
                         raise RuntimeError(
                             f"Configured AB tags not found in controller ({len(missing)}): {', '.join(missing[:8])}"
@@ -1378,12 +1498,12 @@ class GatewayWorker:
                 # sequence, not from the driver itself. Keep this
                 # simple.
                 try:
-                    results = plc.read(*tags)
+                    results = plc.read(*send_tags)
                 except Exception:
                     # One reconnect attempt on broken/stale session.
                     self._close_ab_pycomm3_client()
                     plc = self._ensure_ab_pycomm3_client(path, LogixDriver)
-                    results = plc.read(*tags)
+                    results = plc.read(*send_tags)
                 if not isinstance(results, list):
                     results = [results]
                 if not results:
@@ -1404,7 +1524,7 @@ class GatewayWorker:
                 for idx, res in enumerate(results):
                     requested_tag = tags[idx]
                     reported_tag = str(getattr(res, "tag", "") or "")
-                    if reported_tag and _norm_tag(reported_tag) != _norm_tag(requested_tag):
+                    if reported_tag and _norm_tag(reported_tag) != _norm_tag(send_tags[idx]):
                         # Mismatch is a protocol-level issue, not a per-tag
                         # one — bail out so the legacy diagnostics surface.
                         raise RuntimeError(
@@ -1490,7 +1610,9 @@ class GatewayWorker:
         except Exception as exc:
             raise RuntimeError(f"pylogix unavailable: {exc}") from exc
 
-        last_error = ""
+        # Every slot's error, not the last one's: the customer's log showed
+        # slot 1's "Link address not available" and hid what slot 0 said.
+        slot_errors: list[str] = []
         base_ip = (self.config.plc_ip or "").strip().split("/", 1)[0]
         slots: List[int] = []
         for p in candidate_paths:
@@ -1576,9 +1698,9 @@ class GatewayWorker:
             except Exception as exc:
                 if self._ab_pylogix_ip == base_ip and self._ab_pylogix_slot == slot:
                     self._close_ab_pylogix_client()
-                last_error = str(exc)
+                slot_errors.append(f"slot {slot}: {exc}")
                 continue
-        raise RuntimeError(f"all slot attempts failed ({', '.join(str(s) for s in slots)}): {last_error}")
+        raise RuntimeError("all slot attempts failed -> " + " | ".join(slot_errors))
 
     def _parse_snap7_tag(self, raw_tag: str) -> tuple[str, int, int, str, int]:
         # Supported forms:
@@ -2641,6 +2763,22 @@ class GatewayWorker:
                     sock.settimeout(float(
                         os.environ.get("TRUSTNODE_AB_SOCKET_TIMEOUT_SECONDS", "2.0") or "2.0"
                     ))
+            except Exception:
+                pass
+            # One line per connect saying what answered. 2026-12-07: a
+            # customer's log could not say which controller the worker had
+            # reached, nor that its tag table had come back empty.
+            try:
+                info = getattr(plc, "info", None) or {}
+                rev = info.get("revision") or {}
+                table = getattr(plc, "tags", None)
+                _GW_LOG.info(
+                    "ab-connect gateway=%s route=%s controller=%s rev=%s.%s keyswitch=%s tags=%s programs=%s",
+                    self.gateway_id, path, info.get("name") or "?",
+                    rev.get("major", "?"), rev.get("minor", "?"), info.get("keyswitch") or "?",
+                    len(table) if isinstance(table, dict) else "?",
+                    ", ".join(sorted((info.get("programs") or {}).keys())) or "-",
+                )
             except Exception:
                 pass
             self._ab_pycomm3_client = plc
@@ -5572,8 +5710,13 @@ class PLCManager:
         w._startup_started_monotonic = time.monotonic()
         w._stalled_read_cycles = 0
         w._cycle_overrun_streak = 0
+        # Keep the device's own error beside the restart: with the connect
+        # backoff a worker whose controller is down completes no cycle for
+        # 30 s on purpose, and this line used to replace the cause.
+        _cause = str(getattr(w, "_ab_last_error", "") or "")[:300]
         w.last_error = (
             f"Restarted by supervisor watchdog after {idle_s:.0f}s stall."
+            + (f" Last device error: {_cause}" if _cause else "")
         )
         w.latest_readings = []
         _trace("5.reset_state.done")

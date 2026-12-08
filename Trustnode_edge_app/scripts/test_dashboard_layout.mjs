@@ -14,11 +14,13 @@ import {
   compactWidgets,
   normalizeWidgets,
   packWidgetsReadingOrder,
+  clampCarouselSeconds,
   findFirstFreeSpot,
   previewDropRect,
   reflowWidgetsForResize,
   reflowWidgetsForMoveToPoint,
 } from "../frontend/src/components/Dashboard/layoutUtils.js";
+import { readFileSync } from "node:fs";
 
 let pass = 0;
 const fail = [];
@@ -42,6 +44,21 @@ const at = (list, id) => list.find((w) => String(w.id) === id);
 const moved = (before, after, id) => {
   const x = at(before, id), y = at(after, id);
   return x.x !== y.x || x.y !== y.y;
+};
+
+// every widget but the dragged one, as an operator reads the board
+const readingOrder = (list, skip) => list.filter((w) => String(w.id) !== skip)
+  .slice().sort((a, b) => (a.y !== b.y ? a.y - b.y : a.x - b.x))
+  .map((w) => String(w.id)).join(" ");
+const overlap = (list) => {
+  for (const p of list) {
+    for (const q of list) {
+      if (p.id < q.id && p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h) {
+        return p.id + " over " + q.id;
+      }
+    }
+  }
+  return "";
 };
 
 console.log("dashboard layout");
@@ -182,12 +199,96 @@ console.log("settled rows must survive work in a later row");
   const withThird = normalizeWidgets([...base,
     { id: "t1", type: "value", x: 0, y: 8, w: 10, h: 4, config: {} }]);
   const after = reflowWidgetsForMoveToPoint(withThird, "t1", 0, 0);
-  const movedIds = withThird.filter(settledIds)
-    .filter((w) => { const n = at(after, String(w.id)); return !n || n.x !== w.x || n.y !== w.y; })
-    .map((w) => String(w.id));
+  // 2026-12-07: this used to allow "at most 6 moved". On a board whose rows
+  // are FULL, the two widgets under the drop then had nowhere to go but
+  // below everything - behind the six that used to follow them. The owner's
+  // rule replaces the count: "to the right then down, never lose the order".
+  // Every widget may step along; none may change places.
   check("a deliberate drop onto row 1 pushes, it does not scatter",
-        movedIds.length <= 6,
-        movedIds.length + " settled widgets moved: " + movedIds.join(", "));
+        readingOrder(after, "t1") === readingOrder(withThird, "t1"),
+        "order now: " + readingOrder(after, "t1"));
+  check("  and nothing overlaps", overlap(after) === "", overlap(after));
+}
+
+console.log("");
+console.log("a drop pushes right, then down, and never changes the order");
+
+function row(n) {
+  // n widgets side by side, the row an operator fills before adding one more
+  const list = [];
+  for (let i = 0; i < n; i += 1) {
+    list.push({ id: "w" + i, type: "value", x: i * 8, y: 0, w: 8, h: 4, config: {} });
+  }
+  return list;
+}
+
+{
+  // five widgets fill the top row; a new one is dropped on the top-left
+  const before = normalizeWidgets([...row(5),
+    { id: "new", type: "value", x: 0, y: 4, w: 8, h: 4, config: {} }]);
+  const after = reflowWidgetsForMoveToPoint(before, "new", 0, 0);
+  check("top-left drop: the new widget is where it was dropped",
+        at(after, "new").x === 0 && at(after, "new").y === 0);
+  check("top-left drop: the others keep their order",
+        readingOrder(after, "new") === "w0 w1 w2 w3 w4", readingOrder(after, "new"));
+  check("top-left drop: each steps one place right, the last goes down",
+        ["w0", "w1", "w2", "w3"].every((id, i) => at(after, id).x === (i + 1) * 8 && at(after, id).y === 0)
+        && at(after, "w4").x === 0 && at(after, "w4").y === 4,
+        after.map((w) => w.id + "@" + w.x + "," + w.y).join(" "));
+  check("top-left drop: nothing overlaps", overlap(after) === "", overlap(after));
+}
+
+{
+  // the same row, dropped on the top-RIGHT: only the last widget is in the way
+  const before = normalizeWidgets([...row(5),
+    { id: "new", type: "value", x: 0, y: 4, w: 8, h: 4, config: {} }]);
+  const after = reflowWidgetsForMoveToPoint(before, "new", 32, 0);
+  check("top-right drop: the four on the left do not move",
+        ["w0", "w1", "w2", "w3"].every((id) => !moved(before, after, id)));
+  check("top-right drop: the last one goes down to the start of the next row",
+        at(after, "w4").x === 0 && at(after, "w4").y === 4,
+        "w4@" + at(after, "w4").x + "," + at(after, "w4").y);
+  check("top-right drop: the others keep their order",
+        readingOrder(after, "new") === "w0 w1 w2 w3 w4", readingOrder(after, "new"));
+}
+
+{
+  // two rows; a drop in the MIDDLE of the first must not let anything from
+  // row 1 land behind row 2
+  const before = normalizeWidgets([...row(5),
+    ...row(3).map((w) => ({ ...w, id: "s" + w.id.slice(1), y: 4 })),
+    { id: "new", type: "value", x: 0, y: 8, w: 8, h: 4, config: {} }]);
+  const after = reflowWidgetsForMoveToPoint(before, "new", 16, 0);
+  check("mid-row drop: widgets before the drop do not move",
+        !moved(before, after, "w0") && !moved(before, after, "w1"));
+  check("mid-row drop: both rows keep their order",
+        readingOrder(after, "new") === "w0 w1 w2 w3 w4 s0 s1 s2", readingOrder(after, "new"));
+  check("mid-row drop: nothing overlaps", overlap(after) === "", overlap(after));
+}
+
+{
+  // mixed sizes, every cell of a small area: the rule holds wherever it lands
+  const base = normalizeWidgets([
+    { id: "a", type: "value", x: 0, y: 0, w: 10, h: 4, config: {} },
+    { id: "b", type: "value", x: 10, y: 0, w: 20, h: 8, config: {} },
+    { id: "c", type: "value", x: 30, y: 0, w: 10, h: 4, config: {} },
+    { id: "d", type: "value", x: 0, y: 4, w: 10, h: 4, config: {} },
+    { id: "e", type: "value", x: 30, y: 4, w: 10, h: 6, config: {} },
+    { id: "f", type: "value", x: 0, y: 10, w: 40, h: 4, config: {} },
+    { id: "new", type: "value", x: 0, y: 14, w: 12, h: 5, config: {} }]);
+  const want = readingOrder(base, "new");
+  let bad = "";
+  let n = 0;
+  for (let y = 0; y <= 12 && !bad; y += 1) {
+    for (let x = 0; x <= 28 && !bad; x += 1) {
+      const after = reflowWidgetsForMoveToPoint(base, "new", x, y);
+      n += 1;
+      if (overlap(after)) bad = "overlap at drop " + x + "," + y + ": " + overlap(after);
+      else if (readingOrder(after, "new") !== want) bad = "order at drop " + x + "," + y + ": " + readingOrder(after, "new");
+      else if (after.length !== base.length) bad = "a widget was lost at drop " + x + "," + y;
+    }
+  }
+  check("mixed sizes: order and no overlap at every drop cell (" + n + " drops)", bad === "", bad);
 }
 
 {
@@ -233,6 +334,22 @@ console.log("settled rows must survive work in a later row");
         "got: " + JSON.stringify(series(twice).map((s) => s.interpolation)));
   check("  and the other series settings survive too",
         series(twice)[0].line_width === 3 && series(twice)[1].y_max === "50");
+}
+
+{
+  // 2026-12-07: the carousel accepted nothing under 5 s, in four places.
+  const designer = readFileSync(new URL("../frontend/src/components/Dashboard/DashboardDesigner.jsx", import.meta.url), "utf8");
+  check("carousel: 2 s is accepted", clampCarouselSeconds(2) === 2 && clampCarouselSeconds("3") === 3,
+        clampCarouselSeconds(2) + ", " + clampCarouselSeconds("3"));
+  check("carousel: under 2 s is raised to 2", clampCarouselSeconds(1) === 2 && clampCarouselSeconds(0.5) === 2);
+  check("carousel: nothing usable is the 30 s default",
+        [undefined, null, "", "abc", 0, -4].every((v) => clampCarouselSeconds(v) === 30));
+  check("carousel: capped at an hour", clampCarouselSeconds(99999) === 3600);
+  check("carousel: the page has no limit of its own",
+        !/Math[.]max[(]5,|raw >= 5/.test(designer)
+        && /min=[{]DASHBOARD_CAROUSEL_MIN_S[}]/.test(designer)
+        && designer.split("clampCarouselSeconds(").length - 1 >= 4,
+        "uses of the shared rule: " + (designer.split("clampCarouselSeconds(").length - 1));
 }
 
 console.log("");

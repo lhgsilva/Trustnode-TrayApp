@@ -77,8 +77,13 @@ console.log(JSON.stringify([a, b, d, c.readPageCache("x"), store.has("tn.page.ca
     from app.state import app_store, retention_engine
     src = inspect.getsource(retention_engine._refresh_db_stats)
     code = "\n".join(l for l in src.splitlines() if not l.strip().startswith("#"))
+    # 2026-12-07: "MIN(id), MAX(id)" in ONE statement is itself a full scan
+    # (3.0 s on 15M rows; a lone MIN or MAX is a seek) - the census is two
+    # statements now, and this guard asked for the scanning form.
     check("the retention census never runs COUNT(*) over the historian",
-          "COUNT(*)" not in code and "MIN(id), MAX(id)" in code)
+          "COUNT(*)" not in code and "MIN(id), MAX(id)" not in code
+          and "SELECT MIN(id) FROM historian_readings" in code
+          and "SELECT MAX(id) FROM historian_readings" in code)
     app_store.append_historian_rows([{
         "ts_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - i)) + ".000",
         "gateway_id": "gw1", "gateway_name": "PLC", "device_name": "d", "tag_name": "T",

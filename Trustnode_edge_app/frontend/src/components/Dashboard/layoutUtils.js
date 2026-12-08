@@ -78,7 +78,18 @@ export function compactWidgets(widgets) {
   return placed;
 }
 
-export function findFirstFreeSpot(widgetSize, placed, startY = 0) {
+// Carousel: how long one profile stays on screen. 2026-12-07, requested:
+// "the minimum is of 5 sec, the minimum should be anything from 2 s". One
+// rule for the stored value, the timer and the field, so they cannot differ.
+export const DASHBOARD_CAROUSEL_MIN_S = 2;
+export const DASHBOARD_CAROUSEL_MAX_S = 3600;
+export function clampCarouselSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 30;       // nothing usable: the default
+  return Math.max(DASHBOARD_CAROUSEL_MIN_S, Math.min(DASHBOARD_CAROUSEL_MAX_S, n));
+}
+
+export function findFirstFreeSpot(widgetSize, placed, startY = 0, startX = 0) {
   const w = clamp(widgetSize?.w ?? 3, 1, DASHBOARD_GRID_COLS);
   const h = clamp(widgetSize?.h ?? 2, 1, DASHBOARD_GRID_ROWS);
   // Scan from startY (0 = top; an item's own row during resize so displaced
@@ -86,8 +97,11 @@ export function findFirstFreeSpot(widgetSize, placed, startY = 0) {
   // the grid grows vertically, so there is always room further down.
   const lowest = placed.reduce((m, p) => Math.max(m, (p.y || 0) + (p.h || 1)), 0);
   const scanMaxY = Math.min(DASHBOARD_GRID_VIRTUAL_ROWS - h, lowest + h + 4);
-  for (let y = Math.max(0, Math.floor(startY)); y <= scanMaxY; y += 1) {
-    for (let x = 0; x <= DASHBOARD_GRID_COLS - w; x += 1) {
+  // startX applies to the FIRST row only: "from this cell onward, in reading
+  // order". Every caller but the drop passes 0 and scans whole rows as before.
+  const firstY = Math.max(0, Math.floor(startY));
+  for (let y = firstY; y <= scanMaxY; y += 1) {
+    for (let x = (y === firstY ? Math.max(0, Math.floor(startX)) : 0); x <= DASHBOARD_GRID_COLS - w; x += 1) {
       const candidate = { x, y, w, h };
       if (canPlace(candidate, placed)) return candidate;
     }
@@ -436,22 +450,36 @@ export function reflowWidgetsForMoveToPoint(widgets, draggedId, targetX, targetY
   // are staying, so their cells are spoken for before anything is relocated.
   // Pass 2 then has the truth to work with, and only the genuinely displaced
   // widgets move.
-  const movers = [];
+  //
+  // 2026-12-07, reported: "when adding a new widget and drag and drop it to
+  // the top or top right the existing widgets should be arranged without
+  // losing the order, to the right then down, never lose the order."
+  //
+  // The two passes kept settled widgets still, and that is what lost the
+  // order: a widget pushed off a full row could not step right (its
+  // neighbour was reserved), so it jumped PAST its neighbours to the first
+  // hole further down - a b c d became b c d ... a. Measured in
+  // test_dashboard_layout.mjs: a drop on the first cell of a full row sent
+  // the first widget behind the three that used to follow it.
+  //
+  // One pass again, in reading order, with the rule that makes it safe:
+  //   * a widget that still fits where it is, and is not overtaken, stays -
+  //     so a drop on row 3 still cannot touch rows 1 and 2;
+  //   * a pushed widget is searched for from ITS OWN cell onward (right,
+  //     then the start of the next row) and never before the widget pushed
+  //     just ahead of it;
+  //   * whoever it lands on is pushed the same way in turn. The push runs
+  //     only as far as it has to and nobody changes places.
+  const after = (y, x, mark) => !mark || y > mark.y || (y === mark.y && x > mark.x);
+  let mark = null;                     // where the last pushed widget landed
   for (const item of others) {
-    if (canPlace(item, placed)) {
+    if (after(item.y, item.x, mark) && canPlace(item, placed)) {
       placed.push({ ...item });        // stays exactly where it was
-    } else {
-      movers.push(item);
+      continue;
     }
-  }
-
-  // Only the displaced ones, searched from their OWN row downward. The scan
-  // runs left to right then on to the next row, so a pushed widget takes the
-  // space to its right first and wraps to the start of the next row - which
-  // is how the operator asked for it: "push item to the right and bottom
-  // first left on the next row so it is better manageable".
-  for (const item of movers) {
-    const free = findFirstFreeSpot({ w: item.w, h: item.h }, placed, item.y);
+    const from = after(item.y, item.x, mark) ? { y: item.y, x: item.x } : mark;
+    const free = findFirstFreeSpot({ w: item.w, h: item.h }, placed, from.y, from.x);
+    mark = { y: free.y, x: free.x };
     placed.push({ ...item, x: free.x, y: free.y });
   }
   return placed;

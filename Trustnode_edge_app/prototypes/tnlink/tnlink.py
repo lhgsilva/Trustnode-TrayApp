@@ -460,8 +460,12 @@ def split_hostport(text: str, default_port: int) -> tuple:
 
 
 def relay_dial(relay: str, code: str, is_agent: bool,
-               connect_timeout: float = 25.0, on_socket=None) -> socket.socket:
-    """Dial the rendezvous and wait to be paired. Outbound only."""
+               connect_timeout: float = 25.0, on_socket=None,
+               room: bytes = None) -> socket.socket:
+    """Dial the rendezvous and wait to be paired. Outbound only.
+
+    `room` overrides the code-derived room - the plant's ID room
+    (id_room) is dialled this way."""
     host, port = split_hostport(relay, 7443)
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if on_socket is not None:
@@ -476,7 +480,8 @@ def relay_dial(relay: str, code: str, is_agent: bool,
         s.close()
         raise
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    s.sendall(R_MAGIC + (b"a" if is_agent else b"c") + room_id(code))
+    s.sendall(R_MAGIC + (b"a" if is_agent else b"c")
+              + (room if room is not None else room_id(code)))
     # An agent waits indefinitely; the relay pings so NAT keeps the path.
     s.settimeout(None if is_agent else 40.0)
     while True:
@@ -918,7 +923,19 @@ def handshake(sock: socket.socket, code_text: str, is_server: bool) -> Secure:
     code = normalise_code(code_text).encode()
     if len(code) < 10:
         raise AuthError("the Connection Code is too short to be safe")
+    return _handshake_key(sock, code, is_server)
 
+
+def _handshake_key(sock: socket.socket, code: bytes, is_server: bool,
+                   client_first: bool = False) -> Secure:
+    """The handshake itself, keyed by any shared secret.
+
+    `handshake` keys it with the Connection Code, byte for byte as before.
+    The ID room (2026-11-04) keys it with a per-pair trust key or with a
+    plant password; for a password the CLIENT proves first, so someone
+    posing as an engineer never receives a proof made from the password
+    that they could test guesses against offline.
+    """
     priv = X25519PrivateKey.generate()
     mine = priv.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
@@ -947,6 +964,34 @@ def handshake(sock: socket.socket, code_text: str, is_server: bool) -> Secure:
     keys = HKDF(algorithm=hashes.SHA256(), length=64,
                 salt=transcript, info=b"tnlink-v1-keys").derive(shared)
     s2c, c2s = keys[:32], keys[32:]
+
+    if client_first:
+        # 2026-11-04, reported: a correct password was answered "the plant
+        # refused the password". A connection CUT here (the old relay did it
+        # to every ID pairing) and a wrong password both reached the engineer
+        # as a hang-up, and the plant counted the cut toward its lock. So a
+        # hang-up stays a ConnectionError at both ends, and a wrong password
+        # is said explicitly: the plant answers with a proof that matches
+        # nothing, which tells the engineer "wrong" and nothing else.
+        if is_server:
+            tag = _recv_exact(sock, 32)          # ConnectionError = a cut
+            try:
+                _verify(code, transcript, b"client", tag)
+            except AuthError:
+                try:
+                    sock.sendall(b"\x00" * 32)
+                except OSError:
+                    pass
+                raise AuthError("wrong password")
+            sock.sendall(_mac(code, transcript, b"server"))
+            return Secure(sock, s2c, c2s)
+        sock.sendall(_mac(code, transcript, b"client"))
+        tag = _recv_exact(sock, 32)              # ConnectionError = a cut
+        try:
+            _verify(code, transcript, b"server", tag)
+        except AuthError:
+            raise AuthError("the plant refused the password")
+        return Secure(sock, c2s, s2c)
 
     # Each side proves it holds the code, over the exact transcript it saw.
     if is_server:
@@ -1009,6 +1054,12 @@ class Server:
         self.firewall = firewall
         self.relay = relay
         self.deadline = time.time() + minutes * 60 if minutes > 0 else 0
+        # 2026-11-04: with unattended access on (a password, or anyone
+        # trusted) the plant keeps waiting by ID past `deadline`, and this
+        # cap applies to each session instead. See _unattended().
+        self.minutes = minutes
+        self._id_dial = None
+        self._pw_fails = []            # times of recent wrong passwords
         # What the operator typed with --allow, kept so a refresh can tell an
         # explicit choice from the default "every private subnet I can see".
         self._allow_arg = list(allow or [])
@@ -1039,6 +1090,12 @@ class Server:
         self.peer = {}                 # who is connected: {"unit", "host", "since"}
         self.alive = True
         self._listener = None
+        # 2026-12-06: the direct route. In relay mode the plant ALSO listens
+        # on its own network, so an engineer on the same network can move the
+        # session off the relay. See _start_direct().
+        self._direct = None            # the LAN listener, when it is up
+        self._direct_why = ""          # why there is none, in plain words
+        self._direct_keys = {}         # key id -> (key, relay session, expires)
 
     def _compute_allow(self) -> list:
         """The networks the engineer may reach, from what is here NOW."""
@@ -1296,8 +1353,15 @@ class Server:
         can be deployed at a customer site.
         """
         backoff = 2.0
+        threading.Thread(target=self._serve_id_room, name="tnlink-id-room",
+                         daemon=True).start()
+        # In its own thread: it asks Windows about the firewall rule, and
+        # the relay path must not wait for that or fail with it.
+        threading.Thread(target=self._start_direct_safe, name="tnlink-direct-start",
+                         daemon=True).start()
         while True:
-            if self.deadline and time.time() > self.deadline:
+            if (self.deadline and time.time() > self.deadline
+                    and not self._unattended()):
                 log("session expired - closing")
                 return 0
             try:
@@ -1355,6 +1419,254 @@ class Server:
             # come back while the old session is still open, and the relay
             # never answers "busy" to the plant's own engineer.
             self._paired(sec, "the relay")
+
+    # -- the direct route (2026-12-06) -------------------------------------
+    def _start_direct_safe(self) -> None:
+        try:
+            self._start_direct()
+        except Exception as exc:                            # noqa: BLE001
+            self._direct_why = "the direct route could not start (%s)" % exc
+            log("direct route not offered - %s" % self._direct_why)
+
+    def _start_direct(self) -> None:
+        """Listen on the plant's own network as well as waiting on the relay.
+
+        Asked for 2026-12-06: the engineer is often on the SAME Wi-Fi as the
+        plant PC, and every exchange still went out to the relay and back
+        (78 ms measured, against a few ms across a building). Nobody can
+        pair here cold: the only thing this listener accepts is a one-time
+        key that was handed to an engineer over an already-paired relay
+        session.
+
+        It must never get in the way of the relay path. Anything that stops
+        it - the setting, a busy port, no firewall rule - is recorded in
+        _direct_why and the engineer is told; the relay carries on as before.
+        """
+        if route_setting() == ROUTE_RELAY:
+            self._direct_why = "the direct route is switched off at the plant"
+            return
+        if self.firewall:
+            # Elevated: the rule is added (local subnet only). Without a
+            # rule Windows drops the connection silently, so do not offer
+            # something that can only time out - and do not even listen:
+            # listening with no rule is what makes Windows put its "allow
+            # this program?" prompt on the plant PC's screen.
+            self._ensure_firewall()
+            if not _fw_rule_exists():
+                self._direct_why = ("the plant's Windows Firewall has no LS-Link "
+                                    "rule - start LS-Link there once as "
+                                    "administrator")
+                log("direct route not offered - %s" % self._direct_why)
+                return
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET,
+                           getattr(socket, "SO_EXCLUSIVEADDRUSE", 0xFFFFFFFB), 1)
+        except OSError:
+            pass
+        try:
+            srv.bind((self.bind, self.port))
+            srv.listen(4)
+        except OSError as exc:
+            srv.close()
+            self._direct_why = ("the plant could not listen on port %d (%s)"
+                                % (self.port, exc.strerror or exc))
+            log("direct route not offered - %s" % self._direct_why)
+            return
+        self._direct = srv
+        log("direct route ready on port %d for an engineer on this network"
+            % self.port)
+        threading.Thread(target=self._serve_direct, args=(srv,),
+                         name="tnlink-direct", daemon=True).start()
+
+    def _serve_direct(self, srv) -> None:
+        while self.alive:
+            try:
+                conn, addr = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._direct_accept, args=(conn, addr),
+                             name="tnlink-direct-accept", daemon=True).start()
+
+    def _direct_offer(self, sec: Secure) -> dict:
+        """What `hello` tells the engineer about the direct route."""
+        if getattr(sec, "route", "") == "direct":
+            return {"on": True}
+        if self._direct is None:
+            return {"why": self._direct_why}
+        now = time.time()
+        with self._sess_lock:
+            for kid in [k for k, v in self._direct_keys.items() if v[2] < now]:
+                self._direct_keys.pop(kid, None)
+            key = getattr(sec, "direct_key", None)
+            if key is None:
+                # Once per session: `hello` is also the link probe and is
+                # asked several times.
+                key = sec.direct_key = os.urandom(32)
+                self._direct_keys[_direct_key_id(key)] = (
+                    key, sec, now + DIRECT_KEY_TTL)
+        return {"port": self.port, "key": key.hex()}
+
+    def _direct_accept(self, conn, addr) -> None:
+        """An engineer arriving on the plant's own network.
+
+        Accepted only with a key this plant handed out, once, to the relay
+        session that is live right now. An unknown key gets no handshake at
+        all, so there is nothing here to try guesses against.
+        """
+        try:
+            conn.settimeout(5.0)
+            head = _recv_exact(conn, DIRECT_HELLO)
+            if head[:len(DIRECT_MAGIC)] != DIRECT_MAGIC:
+                raise AuthError("not a direct-route hello")
+            with self._sess_lock:
+                entry = self._direct_keys.pop(head[len(DIRECT_MAGIC):], None)
+            if not entry:
+                raise AuthError("unknown or already-used key")
+            key, relay_sec, expires = entry
+            if time.time() > expires or self.sec is not relay_sec:
+                raise AuthError("the session that key belonged to is over")
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sec = _handshake_key(conn, key, is_server=True)
+            conn.settimeout(None)
+        except Exception as exc:                            # noqa: BLE001
+            log("direct connection from %s refused - %s" % (addr[0], exc))
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        # The same session on a shorter road: how it authenticated, when it
+        # paired (the time cap does not restart) and the trust key it was
+        # already given all carry over.
+        sec.auth = getattr(relay_sec, "auth", "code")
+        sec.trust_sent = True
+        sec.paired_at = getattr(relay_sec, "paired_at", time.time())
+        sec.route = "direct"
+        log("the engineer moved to the direct route (%s) - this session no "
+            "longer goes through the relay" % addr[0])
+        threading.Thread(target=self._run_session,
+                         args=(sec, "%s:%d (direct)" % (addr[0], addr[1])),
+                         name="tnlink-session", daemon=True).start()
+
+    # -- connect by ID (2026-11-04) ----------------------------------------
+    def _unattended(self) -> bool:
+        """Can someone come in without a code? Then the plant stays up."""
+        try:
+            return access_password_set() or bool(trusted_units())
+        except Exception:                                   # noqa: BLE001
+            return False
+
+    def _serve_id_room(self) -> None:
+        """Wait in the ID room as well, re-dialling after every arrival.
+
+        Always dialled, even with no password and nobody trusted: then an
+        engineer is told WHY ("no password set") instead of the bare "no
+        server is waiting", and nothing is let in either way.
+        """
+        uid = unit_id()
+        if not uid:
+            log("no unit id - connect by ID is unavailable")
+            return
+        room = id_room(uid)
+        backoff = 2.0
+        while self.alive:
+            try:
+                sock = relay_dial(self.relay, "", is_agent=True, room=room,
+                                  on_socket=lambda sk: setattr(self, "_id_dial", sk))
+                backoff = 2.0
+            except AuthError as exc:
+                if not self.alive:
+                    return
+                log("relay refused the ID room: %s - retrying in 30s" % exc)
+                time.sleep(30.0)
+                continue
+            except OSError as exc:
+                if not self.alive:
+                    return
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+                continue
+            if not self.alive:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return
+            # The handshake (scrypt for a password) runs in its own thread,
+            # so the room is waited in again at once.
+            threading.Thread(target=self._id_accept, args=(sock,),
+                             name="tnlink-id-accept", daemon=True).start()
+
+    def _pw_locked(self) -> bool:
+        now = time.time()
+        self._pw_fails = [t for t in self._pw_fails if now - t < PW_FAIL_WINDOW]
+        return len(self._pw_fails) >= PW_FAIL_MAX
+
+    def _id_accept(self, sock) -> None:
+        """One engineer arriving by ID: pick the secret, then pair."""
+        def refuse(byte, why):
+            log("REFUSED by ID - %s" % why)
+            try:
+                sock.sendall(byte)
+                sock.close()
+            except OSError:
+                pass
+
+        try:
+            sock.settimeout(30.0)
+            mode, peer_unit = _id_hello_recv(sock)
+        except (AuthError, ConnectionError, OSError) as exc:
+            log("ID connection dropped before it said who it is (%s)" % exc)
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+        if mode == "t":
+            secret, trusted = self._secret_for(peer_unit)
+            if not trusted:
+                return refuse(ID_NOT_TRUSTED, "%s is not trusted here" % (peer_unit or "?"))
+            key, how = secret.encode(), "trusted"
+        elif mode == "p":
+            key = _access_key()
+            if not key:
+                return refuse(ID_NO_PASSWORD, "no unattended password is set")
+            if self._pw_locked():
+                return refuse(ID_LOCKED, "password access locked after %d failures"
+                              % PW_FAIL_MAX)
+            how = "password"
+        else:
+            return refuse(ID_NOT_TRUSTED, "unknown mode %r" % mode)
+        try:
+            sock.sendall(ID_OK)
+            sec = _handshake_key(sock, key, is_server=True,
+                                 client_first=(mode == "p"))
+            sock.settimeout(None)
+        except AuthError as exc:
+            if mode == "p":
+                self._pw_fails.append(time.time())
+                log("REFUSED by ID - wrong password from %s (%d of %d)"
+                    % (peer_unit or "?", len(self._pw_fails), PW_FAIL_MAX))
+            else:
+                log("REFUSED by ID - %s: %s" % (peer_unit or "?", exc))
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+        except (ConnectionError, OSError) as exc:
+            log("ID pairing cut (%s) - not a wrong password, nothing counted"
+                % type(exc).__name__)
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+        sec.auth = how
+        if mode == "t":
+            touch_trust(peer_unit)
+        self._paired(sec, "ID (%s, %s)" % (how, peer_unit or "?"), burn=False)
 
     # -- lifecycle --------------------------------------------------------
     def serve(self) -> int:
@@ -1502,17 +1814,23 @@ class Server:
             self._release_session(sec)
             log("session closed")
 
-    def _paired(self, sec: Secure, who: str) -> None:
-        spent = self._burn_code()
-        log("PAIRED with %s - the code %s is now spent; this engineer "
-            "holds the next one" % (who, spent))
+    def _paired(self, sec: Secure, who: str, burn: bool = True) -> None:
+        # An engineer who came in by ID did not use the code, so it stays
+        # valid for whoever it was given to.
+        if burn:
+            spent = self._burn_code()
+            log("PAIRED with %s - the code %s is now spent; this engineer "
+                "holds the next one" % (who, spent))
+        else:
+            log("PAIRED with %s" % who)
+        sec.paired_at = time.time()
         threading.Thread(target=self._run_session, args=(sec, who),
                          name="tnlink-session", daemon=True).start()
 
     def stop(self) -> None:
         """Stop accepting and close the live session (the tray's Stop)."""
         self.alive = False
-        for attr in ("_listener", "_dial"):
+        for attr in ("_listener", "_dial", "_id_dial", "_direct"):
             sock = getattr(self, attr, None)
             if sock is not None:
                 try:
@@ -1544,9 +1862,19 @@ class Server:
             self.streams.clear()
 
     # -- per-connection ---------------------------------------------------
+    def _session_deadline(self, sec: Secure) -> float:
+        """When this session ends: the plant's own deadline, or - with
+        unattended access on - `minutes` from when this session paired."""
+        if self._unattended() and self.minutes > 0:
+            return float(getattr(sec, "paired_at", 0) or time.time()) + self.minutes * 60
+        return self.deadline
+
     def _session(self, sec: Secure) -> None:
+        # Once per session: _unattended() reads settings from disk, and this
+        # loop runs per frame.
+        limit = self._session_deadline(sec)
         while True:
-            if self.deadline and time.time() > self.deadline:
+            if limit and time.time() > limit:
                 sec.send(pack_ctrl({"op": "bye", "reason": "session expired"}))
                 log("session expired - dropping client")
                 return
@@ -1599,7 +1927,25 @@ class Server:
                         % (self.peer.get("host") or "?", self.peer.get("unit") or "?"))
             except Exception:                               # noqa: BLE001
                 pass
+            # 2026-11-04: a pairing by code or password makes this engineer
+            # trusted - a per-pair key, handed over once per session, so it
+            # comes back by ID with nothing to type until revoked. One that
+            # came in ON its key is not re-keyed: a lost reply would then
+            # lock it out. An older client ignores the extra key.
+            trust = ""
+            try:
+                if (msg.get("unit") and getattr(sec, "auth", "code") != "trusted"
+                        and not getattr(sec, "trust_sent", False)):
+                    trust = grant_trust(str(msg.get("unit")), str(msg.get("host") or ""))
+                    sec.trust_sent = True
+                    if trust:
+                        log("%s is now a trusted engineer (revoke it under "
+                            "Trusted engineers)" % (msg.get("host") or msg.get("unit")))
+            except Exception as exc:                        # noqa: BLE001
+                log("could not record the engineer as trusted: %s" % exc)
+            limit = self._session_deadline(sec)
             sec.send(pack_ctrl({"op": "hello", "version": VERSION,
+                                "trust": trust,
                                 # What this engineer should use next time.
                                 # An older client ignores it.
                                 "next_code": self.next_code,
@@ -1610,10 +1956,14 @@ class Server:
                                 "unit": unit_id(),
                                 "host": socket.gethostname(),
                                 "subnets": self.subnets,
+                                # 2026-12-06: how to reach this plant on
+                                # its own network, if the engineer is on
+                                # it. An older client ignores it.
+                                "direct": self._direct_offer(sec),
                                 "allow": [str(n) for n in self.allow],
                                 "expires_in_s": (
-                                    int(self.deadline - time.time())
-                                    if self.deadline else 0)}))
+                                    int(limit - time.time())
+                                    if limit else 0)}))
             return
 
         if op == "ping":
@@ -2027,9 +2377,22 @@ class Client:
         #: and the networks both ends share. Both are filled in at connect.
         self.link_ms = 0.0
         self.same_lan = []
+        #: 2026-12-06: which road the session is on ("relay" or "direct"),
+        #: why - in words for the screen - and what the relay cost, so the
+        #: gain is shown as a measurement and not a promise.
+        self.route = ""
+        self.route_note = ""
+        self.relay_ms = 0.0
+        self.direct_addr = ""
+        self._no_direct = False
+        self._switching = False
         self.tunnel = None
         self.tunnel_info = {}
         self.relay = ""
+        #: 2026-11-04: set to reach a plant by its ID instead of a code;
+        #: `password` only for a first contact (cleared once used).
+        self.plant_id = ""
+        self.password = ""
         self.next_sid = 1
         self.lock = threading.Lock()
         self.alive = True
@@ -2037,9 +2400,73 @@ class Client:
     def __init_relay__(self, relay: str) -> None:
         self.relay = relay
 
+    def _connect_by_id(self, relay: str, plant: str, password: str) -> None:
+        """Reach a plant by its ID: our trust key if we have one, else its
+        password. Raises IdRefused with a reason the interface acts on."""
+        token = trust_token_for(plant)
+        if password:
+            mode, key = "p", derive_password_key(password, plant)
+        elif token:
+            mode, key = "t", _trust_key(_trust_hash(token))
+        else:
+            raise IdRefused("need_password",
+                            "this computer has not paired with %s yet - enter "
+                            "its password, or connect once with a code" % plant)
+        deadline = time.time() + 20.0
+        while True:
+            try:
+                s = relay_dial(relay, "", is_agent=False, room=id_room(plant))
+                break
+            except AuthError as exc:
+                if "is waiting" in str(exc) and time.time() < deadline:
+                    time.sleep(2.0)
+                    continue
+                if "is waiting" in str(exc):
+                    raise IdRefused("not_waiting",
+                                    "%s is not waiting by ID - it is not running, "
+                                    "or it is an older build: use its connection "
+                                    "code" % plant)
+                raise
+        try:
+            s.settimeout(30.0)
+            _id_hello_send(s, mode, unit_id())
+            answer = _recv_exact(s, 1)
+        except (ConnectionError, OSError):
+            s.close()
+            raise IdRefused("cut", _CUT_MSG)
+        if answer != ID_OK:
+            s.close()
+            reason, msg = _ID_REFUSALS.get(answer, ("not_trusted", "refused by the plant"))
+            if reason == "not_trusted" and mode == "t":
+                remember_trust(plant, "")          # revoked: stop presenting it
+            raise IdRefused(reason, msg)
+        try:
+            self.sec = _handshake_key(s, key, is_server=False,
+                                      client_first=(mode == "p"))
+        except AuthError:
+            # A real mismatch: the plant answered with a proof that is not
+            # ours. Only this - or its explicit "not trusted" - is a refusal.
+            s.close()
+            if mode == "p":
+                raise IdRefused("bad_password", "the plant refused the password")
+            remember_trust(plant, "")
+            raise IdRefused("not_trusted", _ID_REFUSALS[ID_NOT_TRUSTED][1])
+        except (ConnectionError, OSError):
+            # Cut, not refused: the key stays, and nobody is told the
+            # password was wrong.
+            s.close()
+            raise IdRefused("cut", _CUT_MSG)
+        s.settimeout(None)
+
     def connect(self) -> None:
         relay = getattr(self, "relay", "")
-        if relay:
+        plant = normalise_unit_id(getattr(self, "plant_id", ""))
+        if plant and not relay:
+            raise IdRefused("not_waiting", "connecting by ID needs the relay")
+        if plant:
+            self._connect_by_id(relay, plant, getattr(self, "password", ""))
+            self.password = ""             # not kept once it has been used
+        elif relay:
             # 2026-11-02: the plant re-dials the relay right after a session
             # ends (or, on a current build, right after it pairs), so for a
             # few seconds the room may not exist yet. "No server is waiting"
@@ -2059,12 +2486,23 @@ class Client:
             s.settimeout(15.0)
             s.connect((self.host, self.port))
             s.settimeout(None)
-        self.sec = handshake(s, self.code, is_server=False)
-        threading.Thread(target=self._reader, daemon=True).start()
+        if not plant:
+            self.sec = handshake(s, self.code, is_server=False)
+        threading.Thread(target=self._reader, args=(self.sec,),
+                         daemon=True).start()
         # Who is calling - extra keys an older server ignores.
         self.sec.send(pack_ctrl({"op": "hello", "unit": unit_id(),
                                  "host": socket.gethostname()}))
         self.info = self._await("hello", 15) or {}
+        if plant and not self.info:
+            # Paired, then cut before the plant answered - not a refusal.
+            self.sec.close()
+            raise IdRefused("cut", _CUT_MSG)
+        if plant and str(self.info.get("unit") or "").upper() != plant:
+            # The key proved it, but say so plainly if it ever is not.
+            self.sec.close()
+            raise IdRefused("wrong_plant", "reached %s, not %s"
+                            % (self.info.get("unit") or "?", plant))
         # 2026-10-31: file this machine in the address book the moment we know
         # who it is. Keyed by its permanent unit id, so the entry survives the
         # pairing code rotating and the far end being renamed - which is what
@@ -2098,7 +2536,175 @@ class Client:
             pass                       # an address book must never break a link
         self.measure_link()
         self.detect_same_lan()
+        try:
+            self._try_direct()
+        except _DirectBroke:
+            # The plant took the direct connection and it then failed, so
+            # the relay session is gone with it. Come back through the
+            # relay - with the next code, or the trust key - and do not try
+            # the direct route again on this connection.
+            self._no_direct = True
+            if not plant and self.info.get("next_code"):
+                self.code = str(self.info.get("next_code"))
+            print("  the direct route failed - reconnecting through the relay")
+            return self.connect()
         self._announce_peer()
+
+    # -- the direct route (2026-12-06) -------------------------------------
+    def _direct_hosts(self) -> list:
+        """The plant's addresses worth trying from this PC."""
+        try:
+            import tnlink_tun as TT
+            mine = [a.get("ip") for a in local_subnets()]
+            return direct_candidates(self.info.get("subnets") or [],
+                                     TT.local_prefixes(), mine)
+        except Exception:                                   # noqa: BLE001
+            return []
+
+    def _relay_answers(self) -> bool:
+        try:
+            self.sec.send(pack_ctrl({"op": "hello"}))
+            return self._await("hello", 5) is not None
+        except Exception:                                   # noqa: BLE001
+            return False
+
+    def _try_direct(self) -> None:
+        """Move the session onto the local network when the plant is on it.
+
+        Sharing an address range proves nothing: two sites both use
+        192.168.0.0/24, guest Wi-Fi keeps its clients apart, firewalls drop.
+        So the attempt itself is the test - a connection that opens within
+        DIRECT_CONNECT_S, faster than the relay, to something that holds the
+        one-time key the plant just sent over the encrypted session. Anything
+        less and the session stays where it is; route_note says why.
+
+        Done at connect only, before a tunnel or a stream exists, so nothing
+        is ever moved mid-download.
+        """
+        self.route_note = ""
+        self.relay_ms = 0.0
+        self.direct_addr = ""
+        if not self.relay:
+            self.route = "direct"          # reached at its address, no relay
+            return
+        self.route = "relay"
+        self.relay_ms = self.link_ms
+        if self._no_direct:
+            self.route_note = ("the direct route was tried and failed - "
+                               "using the relay")
+            return
+        if route_setting() == ROUTE_RELAY:
+            self.route_note = "set to always use the relay"
+            return
+        if not self.same_lan:
+            return                         # different networks: nothing to say
+        offer = self.info.get("direct")
+        if not isinstance(offer, dict):
+            self.route_note = ("on the plant's network, but the plant runs an "
+                               "older LS-Link with no direct route")
+            return
+        if not offer.get("key"):
+            self.route_note = ("on the plant's network, but %s"
+                               % (offer.get("why") or
+                                  "the plant is not offering the direct route"))
+            return
+        try:
+            key = bytes.fromhex(str(offer.get("key")))
+            port = int(offer.get("port") or 0)
+        except (ValueError, TypeError):
+            return
+        hosts = self._direct_hosts()
+        if not hosts or not port:
+            self.route_note = ("the plant uses the same address range, but "
+                               "none of its addresses is on a network this "
+                               "PC is connected to")
+            return
+        sock, ms, why = None, 0.0, ""
+        for host in hosts:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(DIRECT_CONNECT_S)
+            t0 = time.perf_counter()
+            try:
+                s.connect((host, port))
+            except (socket.timeout, TimeoutError):
+                # Windows takes ~2 s to report a refusal, so "nothing
+                # listens there" lands here as well - measured 2026-12-06.
+                why = ("%s did not answer - Wi-Fi client isolation, a "
+                       "firewall, or that address is a different machine "
+                       "(the same range at another site)" % host)
+            except OSError as exc:
+                why = ("%s could not be reached (%s)"
+                       % (host, exc.strerror or type(exc).__name__))
+            else:
+                ms = (time.perf_counter() - t0) * 1000.0
+                sock = s
+                break
+            s.close()
+        if sock is None:
+            self.route_note = why + "; using the relay"
+            return
+        if self.link_ms and ms >= self.link_ms:
+            sock.close()
+            self.route_note = ("the local network is no faster than the relay "
+                               "(%.0f ms against %.0f) - using the relay"
+                               % (ms, self.link_ms))
+            return
+        old = self.sec
+        self._switching = True
+        try:
+            try:
+                sock.settimeout(5.0)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.sendall(DIRECT_MAGIC + _direct_key_id(key))
+                new = _handshake_key(sock, key, is_server=False)
+                sock.settimeout(None)
+            except Exception:                               # noqa: BLE001
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                if not self._relay_answers():
+                    self.sec = None
+                    raise _DirectBroke()
+                self.route_note = ("%s answered but could not prove it is "
+                                   "this plant - using the relay" % host)
+                return
+            while True:                    # late answers to the relay probes
+                try:
+                    self.replies.get_nowait()
+                except queue.Empty:
+                    break
+            self.sec = new
+            threading.Thread(target=self._reader, args=(new,),
+                             daemon=True).start()
+            try:
+                new.send(pack_ctrl({"op": "hello", "unit": unit_id(),
+                                    "host": socket.gethostname()}))
+                again = self._await("hello", 5) or {}
+            except Exception:                               # noqa: BLE001
+                again = {}
+            if (not again or str(again.get("unit") or "")
+                    != str(self.info.get("unit") or "")):
+                # Neither session is ours now; the readers of both must
+                # end quietly, not report a lost link.
+                self.sec = None
+                try:
+                    new.close()
+                except Exception:                           # noqa: BLE001
+                    pass
+                raise _DirectBroke()
+            try:
+                old.close()
+            except Exception:                               # noqa: BLE001
+                pass
+        finally:
+            self._switching = False
+        self.route = "direct"
+        self.direct_addr = "%s:%d" % (host, port)
+        self.measure_link()
+        self.route_note = ("direct over the local network - %.0f ms per "
+                           "exchange instead of %.0f through the relay"
+                           % (self.link_ms, self.relay_ms))
 
     def measure_link(self, samples: int = 3) -> float:
         """How long one exchange with the plant takes, end to end.
@@ -2176,8 +2782,11 @@ class Client:
         print("  its networks : %s" % (", ".join(nets) or "none offered"))
         if self.link_ms:
             print("  link         : %.0f ms per exchange%s"
-                  % (self.link_ms, " (through the relay)" if self.relay else ""))
-        if self.same_lan:
+                  % (self.link_ms, " (through the relay)"
+                     if self.route == "relay" else ""))
+        if self.route_note:
+            print("  route        : %s" % self.route_note)
+        if self.same_lan and self.route == "relay":
             print("  NOTE         : this PC is on the same network as the")
             print("                 plant (%s) - every exchange is going out"
                   % ", ".join(self.same_lan))
@@ -2189,10 +2798,14 @@ class Client:
               "the code.")
         print()
 
-    def _reader(self) -> None:
+    def _reader(self, sec=None) -> None:
+        # Bound to ONE session (2026-12-06). Moving to the direct route
+        # replaces self.sec, and the plant drops the relay session the
+        # moment it takes the direct one - that must not read as "link lost".
+        sec = sec or self.sec
         try:
-            while self.alive:
-                kind, a, b = parse(self.sec.recv())
+            while self.alive and self.sec is sec:
+                kind, a, b = parse(sec.recv())
                 if kind == TUN:
                     if self.tunnel:
                         self.tunnel.inject(b)
@@ -2216,12 +2829,16 @@ class Client:
                             pass
                     continue
                 if a.get("op") == "bye":
+                    if self.sec is not sec or self._switching:
+                        return
                     print("\n  server closed the link: %s"
                           % a.get("reason", "?"))
                     self.alive = False
                     return
                 self.replies.put(a)
         except Exception as exc:
+            if self.sec is not sec or self._switching:
+                return                     # the session moved; not a loss
             if self.alive:
                 print("\n  link lost: %s" % type(exc).__name__)
             self.alive = False
@@ -4025,6 +4642,244 @@ def trust_token_for(unit: str) -> str:
         if isinstance(r, dict) and str(r.get("unit") or "").upper() == unit:
             return str(r.get("token") or "")
     return ""
+
+
+def touch_trust(unit: str) -> None:
+    """Plant side: note when a trusted engineer last came in by ID."""
+    import time as _t
+    unit = str(unit or "").strip().upper()
+    data = _load_settings()
+    hit = False
+    for r in (data.get("trusted") or []):
+        if isinstance(r, dict) and str(r.get("unit") or "").upper() == unit:
+            r["last_utc"] = _t.time()
+            hit = True
+    if hit:
+        _save_settings(data)
+
+
+def _trust_key(stored_hash: str) -> bytes:
+    """The handshake secret for a trusted pair. Both ends derive it from the
+    HASH, so the plant never keeps the key itself in the clear."""
+    return ("tnlink-trust:" + str(stored_hash or "")).encode()
+
+
+# --------------------------------------------------------------------------
+# Connect by plant ID.
+#
+# 2026-11-04, requested: "ID + fixed plant password" - the engineer types
+# only the plant's ID, the way AnyDesk/TeamViewer work.
+#
+# The plant waits on the relay in a SECOND room, derived from its unit id,
+# beside the code room it always had. Only new builds ever dial an ID room,
+# so it can open with a short message saying how the engineer will prove
+# itself - which is exactly what broke interoperability when it was put in
+# front of the CODE handshake on 2026-10-31. The code room is unchanged.
+#
+#   ID hello (48 bytes):  "TNI1" | mode | engineer unit id, NUL padded
+#       mode  't'  a per-pair key from an earlier pairing (trust store)
+#             'p'  the plant's fixed password
+#   plant answers one byte: 0 ok, then the handshake keyed by that secret,
+#   or one of the refusals below, so the engineer is told what to do next.
+#
+# The password is NOT a PAKE: a peer who can pose as the plant can test
+# guesses offline. So it is stretched with scrypt, has a minimum length,
+# the engineer proves first (a fake engineer learns nothing to test), and
+# the plant locks password mode after repeated failures.
+# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# The direct route (2026-12-06): same network, no relay in the middle.
+#
+# Pairing is unchanged and still goes through the relay. Once paired, the
+# plant hands the engineer a one-time key and the engineer tries the plant's
+# own address. "Same subnet" is only a hint - two sites both use
+# 192.168.0.0/24, guest Wi-Fi isolates its clients, firewalls drop - so the
+# connection attempt itself is the test, and the key is the proof that what
+# answered is this plant. Anything short of that stays on the relay.
+ROUTE_AUTO = "auto"
+ROUTE_RELAY = "relay"
+DIRECT_MAGIC = b"TND1"
+DIRECT_HELLO = len(DIRECT_MAGIC) + 16
+DIRECT_KEY_TTL = 60.0
+DIRECT_CONNECT_S = 1.5
+
+
+class _DirectBroke(Exception):
+    """The direct route paired and then failed; the relay session is gone."""
+
+
+def route_setting() -> str:
+    """'auto' (direct when it is there and faster) or 'relay' (never)."""
+    value = str(_load_settings().get("route") or ROUTE_AUTO).strip().lower()
+    return ROUTE_RELAY if value == ROUTE_RELAY else ROUTE_AUTO
+
+
+def set_route(value: str) -> bool:
+    value = str(value or "").strip().lower()
+    if value not in (ROUTE_AUTO, ROUTE_RELAY):
+        return False
+    data = _load_settings()
+    data["route"] = value
+    return bool(_save_settings(data))
+
+
+def _direct_key_id(key: bytes) -> bytes:
+    import hashlib
+    return hashlib.sha256(b"tnlink-direct-key|" + key).digest()[:16]
+
+
+def direct_candidates(plant_subnets: list, my_prefixes: list,
+                      my_addresses: list) -> list:
+    """The plant's addresses this PC can reach without a router.
+
+    Only real network cards at the plant, only ranges this PC is itself
+    on, and never an address this PC holds (that is another site that
+    happens to use the same range).
+    """
+    nets = []
+    for c in my_prefixes or []:
+        try:
+            nets.append(ipaddress.ip_network(str(c), strict=False))
+        except ValueError:
+            continue
+    mine = {str(a) for a in (my_addresses or [])}
+    out = []
+    for a in plant_subnets or []:
+        if not isinstance(a, dict) or a.get("kind", "lan") != "lan":
+            continue
+        try:
+            ip = ipaddress.ip_address(str(a.get("ip") or ""))
+        except ValueError:
+            continue
+        if str(ip) in mine or str(ip) in out:
+            continue
+        if any(ip in n for n in nets):
+            # The card with the default gateway first: that is the plant
+            # PC's main network, the likeliest one to be shared.
+            if a.get("gateway"):
+                out.insert(0, str(ip))
+            else:
+                out.append(str(ip))
+    return out
+
+
+ID_MAGIC = b"TNI1"
+ID_HELLO = 48
+ID_OK = b"\x00"
+ID_NOT_TRUSTED = b"\x01"
+ID_NO_PASSWORD = b"\x02"
+ID_LOCKED = b"\x03"
+PASSWORD_MIN = 10
+PW_FAIL_MAX = 5
+PW_FAIL_WINDOW = 600.0
+
+_ID_REFUSALS = {
+    ID_NOT_TRUSTED: ("not_trusted",
+                     "this plant does not trust this computer (it was never "
+                     "paired, or the plant revoked it) - enter the plant's "
+                     "password, or connect once with a code"),
+    ID_NO_PASSWORD: ("no_password",
+                     "this plant has no unattended password set - ask for "
+                     "its connection code"),
+    ID_LOCKED: ("locked",
+                "too many wrong passwords - the plant has locked password "
+                "access for a few minutes"),
+}
+
+
+_CUT_MSG = ("the connection was cut while pairing - nothing was refused; "
+            "try again (if it keeps happening, the relay may need updating)")
+
+
+class IdRefused(AuthError):
+    """A connect by ID the plant turned down, with a reason the UI acts on:
+    not_trusted, no_password, locked, bad_password, need_password, cut,
+    not_waiting, wrong_plant."""
+
+    def __init__(self, reason: str, msg: str):
+        super().__init__(msg)
+        self.reason = reason
+
+
+def normalise_unit_id(text: str) -> str:
+    """"TNU-XXXX-XXXX-XXXX" from whatever was pasted, or "" if it is not an ID.
+
+    Same tolerance as a code (spaces, case, typographed dashes, O for 0).
+    A code cannot be mistaken for an ID: a code is 15 characters after its
+    prefix, an ID 12 hex digits.
+    """
+    s = str(text or "")
+    for dash in ("‐", "‑", "‒", "–", "—", "−"):
+        s = s.replace(dash, "-")
+    s = "".join(ch for ch in s if ch.isalnum()).upper()
+    if s.startswith("TNU"):
+        s = s[3:]
+    s = s.replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(s) != 12 or any(ch not in "0123456789ABCDEF" for ch in s):
+        return ""
+    return "TNU-%s-%s-%s" % (s[0:4], s[4:8], s[8:12])
+
+
+def id_room(unit: str) -> bytes:
+    """The relay room a plant waits in under its ID. Not a secret - the ID
+    is public - so getting in still needs a trust key or the password."""
+    h = c_hmac.HMAC(normalise_unit_id(unit).encode(), hashes.SHA256())
+    h.update(b"tnlink-id-room")
+    return h.finalize()[:16]
+
+
+def derive_password_key(password: str, unit: str) -> bytes:
+    """scrypt(password), salted with the plant's ID. ~0.1 s a guess."""
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    salt = ("tnlink-pw-v1:" + normalise_unit_id(unit)).encode()
+    return Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(
+        str(password or "").strip().encode("utf-8"))
+
+
+def access_password_set() -> bool:
+    return bool(_access_key())
+
+
+def _access_key() -> bytes:
+    try:
+        return bytes.fromhex(str((_load_settings().get("access") or {}).get("key") or ""))
+    except (ValueError, AttributeError):
+        return b""
+
+
+def set_access_password(password: str) -> tuple:
+    """Plant side: set the unattended password. Stores only its scrypt key."""
+    import time as _t
+    pw = str(password or "").strip()
+    if len(pw) < PASSWORD_MIN:
+        return False, "use at least %d characters" % PASSWORD_MIN
+    uid = unit_id()
+    if not uid:
+        return False, "this PC has no unit id"
+    data = _load_settings()
+    data["access"] = {"key": derive_password_key(pw, uid).hex(),
+                      "set_utc": _t.time()}
+    return (True, "password set") if _save_settings(data) else (False, "could not save")
+
+
+def clear_access_password() -> bool:
+    data = _load_settings()
+    had = bool(data.pop("access", None))
+    _save_settings(data)
+    return had
+
+
+def _id_hello_send(sock, mode: str, unit: str) -> None:
+    body = str(unit or "").encode("ascii", "replace")[:ID_HELLO - 5]
+    sock.sendall(ID_MAGIC + mode.encode()[:1] + body.ljust(ID_HELLO - 5, b"\x00"))
+
+
+def _id_hello_recv(sock) -> tuple:
+    blob = _recv_exact(sock, ID_HELLO)
+    if not blob.startswith(ID_MAGIC):
+        raise AuthError("not an LS-Link ID connection")
+    return (blob[4:5].decode("ascii", "replace"),
+            blob[5:].rstrip(b"\x00").decode("ascii", "replace").upper())
 
 
 #: Sent before the handshake so each end can choose the right secret. The

@@ -104,6 +104,59 @@ function joinDuration(n, unitSeconds) {
   return `${Math.max(1, Math.round(Number(n) || 1))}${suffix}`;
 }
 
+/* 2026-12-07, reported: "did not save", "the delete option is only shown
+   sometimes", "does not let me change the configuration of each group".
+   Nothing on this page was broken on its own; it hid what happened:
+     - a refused save was written into the Storage card, BEHIND the editor;
+     - a status call that had not answered read as "no policy is active" and
+       took "Turn off" and the levels with it until it did;
+     - when the options call failed, every "one value every" list was empty;
+     - a number field snapped back to 1 the moment it was cleared.
+   The same list the server offers (RESOLUTION_CHOICES in retention_engine.py),
+   for when the options call has not answered. */
+const FALLBACK_RESOLUTIONS = [
+  ["5s", 5], ["10s", 10], ["15s", 15], ["30s", 30],
+  ["1m", 60], ["5m", 300], ["10m", 600], ["15m", 900], ["30m", 1800],
+  ["1h", 3600], ["2h", 7200], ["4h", 14400], ["6h", 21600], ["12h", 43200],
+  ["1d", 86400],
+].map(([label, seconds]) => ({ label, seconds }));
+
+//: Which card an action's result is shown in - beside the button pressed.
+const NOTE_PLACE = {
+  save: "policy", activate: "policy", deact: "policy", del: "policy",
+  bkcfg: "backups", bkfull: "backups", restore: "backups", delbk: "backups",
+  cancelrestore: "backups",
+};
+
+function PlacedNote({ note, place }) {
+  if (!note || (note.place || "storage") !== place) return null;
+  return (
+    <div className={note.tone === "error" ? "error" : "info-note"} style={{ marginTop: 10 }}>
+      {note.text}
+    </div>
+  );
+}
+
+/* A number the operator can retype. The field was bound to the saved value,
+   which is never below 1 - so clearing it to type a new number snapped
+   straight back to "1" and typing 14 gave 114. The typed text is kept here;
+   a number of 1 or more is applied as it is typed, anything else goes back to
+   the saved value on leaving the field. */
+function KeepNumber({ value, onCommit }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => { setText(String(value)); }, [value]);
+  return (
+    <input type="number" min="1" style={{ width: 70 }} value={text}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setText(raw);
+        const n = Number(raw);
+        if (raw !== "" && Number.isFinite(n) && n >= 1) onCommit(Math.round(n));
+      }}
+      onBlur={() => setText(String(value))} />
+  );
+}
+
 function blankPolicy() {
   return {
     id: "",
@@ -209,6 +262,12 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
   const [editor, setEditor] = useState(null);       // policy draft or null
   const [estimate, setEstimate] = useState(null);
   const [estimateError, setEstimateError] = useState("");
+  const [editorError, setEditorError] = useState("");   // shown INSIDE the editor
+  const [statusError, setStatusError] = useState("");
+  const [policiesLoaded, setPoliciesLoaded] = useState(false);
+  const [policiesError, setPoliciesError] = useState("");
+  const [optionsError, setOptionsError] = useState("");
+  const estimateSeq = useRef(0);
   //: Local and cloud sizes. Loaded once on open and on demand - it is a
   //: COUNT over the historian plus a cloud round trip, so it does not
   //: belong on a poll.
@@ -240,50 +299,68 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
 
   useEffect(() => { loadStorage(); }, [loadStorage]);
 
-  const flash = useCallback((tone, text) => {
+  const flash = useCallback((tone, text, place = "storage") => {
     if (!mounted.current) return;
-    setNote({ tone, text });
+    setNote({ tone, text, place });
     if (tone !== "error") setTimeout(() => mounted.current && setNote(null), 6000);
   }, []);
 
   const refresh = useCallback(async () => {
     try {
+      // The three are independent: one that has not answered must not be
+      // read as "there is none" - it is said, with the reason.
+      let stErr = "";
+      let polErr = "";
       const [st, pol, bk] = await Promise.all([
-        getRetentionStatus().catch(() => null),
-        listRetentionPolicies().catch(() => null),
+        getRetentionStatus().catch((e) => { stErr = String(e?.message || e); return null; }),
+        listRetentionPolicies().catch((e) => { polErr = String(e?.message || e); return null; }),
         listBackupsV2().catch(() => null),
       ]);
       if (!mounted.current) return;
       if (st?.status) setStatus(st.status);
-      if (Array.isArray(pol?.policies)) setPolicies(pol.policies);
+      setStatusError(st?.status ? "" : (stErr || "no answer"));
+      if (Array.isArray(pol?.policies)) { setPolicies(pol.policies); setPoliciesLoaded(true); }
+      setPoliciesError(Array.isArray(pol?.policies) ? "" : (polErr || "no answer"));
       if (Array.isArray(bk?.rows)) setBackups(bk.rows);
     } catch (err) {
       flash("error", String(err?.message || err));
     }
   }, [flash]);
 
+  const loadOptions = useCallback(() => {
+    getRetentionOptions()
+      .then((o) => { if (mounted.current) { setOptions(o); setOptionsError(""); } })
+      .catch((e) => mounted.current && setOptionsError(String(e?.message || e)));
+  }, []);
+
   useEffect(() => {
     refresh();
-    getRetentionOptions().then((o) => mounted.current && setOptions(o)).catch(() => {});
+    loadOptions();
     getRetentionRunsV2(15).then((r) => mounted.current && setRuns(r?.runs || [])).catch(() => {});
     const t = setInterval(refresh, 15000);
     return () => clearInterval(t);
-  }, [refresh]);
+  }, [refresh, loadOptions]);
 
-  const active = status?.policy || null;
-  const noPolicy = !active;
+  // The policy list knows which one is active too, and answers when the
+  // status (which measures the disk and the history) has not.
+  const active = status?.policy || policies.find((p) => p.is_active) || null;
+  // "No policy" is a statement about the edge; only make it once one of the
+  // two sources has actually answered.
+  const noPolicy = (Boolean(status) || policiesLoaded) && !active;
 
   /* ---------------------------------------------------------- estimate */
   const requestEstimate = useCallback((draft) => {
     if (estimateTimer.current) clearTimeout(estimateTimer.current);
     estimateTimer.current = setTimeout(async () => {
+      // An answer for an older draft must not overwrite a newer one.
+      const seq = ++estimateSeq.current;
       try {
         const res = await estimateRetentionPolicy(draft);
-        if (!mounted.current) return;
+        if (!mounted.current || seq !== estimateSeq.current) return;
         setEstimate(res.estimate);
         setEstimateError("");
       } catch (err) {
-        if (!mounted.current) return;
+        if (!mounted.current || seq !== estimateSeq.current) return;
         setEstimate(null);
         setEstimateError(String(err?.message || err));
       }
@@ -297,6 +374,7 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
     setEditor(draft);
     setEstimate(null);
     setEstimateError("");
+    setEditorError("");
     requestEstimate(draft);
   }, [requestEstimate]);
 
@@ -316,10 +394,10 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
     try {
       const res = await fn();
       await refresh();
-      if (okText) flash("ok", typeof okText === "function" ? okText(res) : okText);
+      if (okText) flash("ok", typeof okText === "function" ? okText(res) : okText, NOTE_PLACE[label]);
       return res;
     } catch (err) {
-      flash("error", String(err?.message || err));
+      flash("error", String(err?.message || err), NOTE_PLACE[label]);
       return null;
     } finally {
       if (mounted.current) setBusy("");
@@ -370,13 +448,23 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
 
   const savePolicy = useCallback(async (activateAfter) => {
     if (!editor) return;
-    const res = await act("save", () => saveRetentionPolicyV2({ ...editor, activate: activateAfter }),
-      activateAfter ? "Policy saved and activated." : "Policy saved.");
-    if (res) {
+    // Not through act(): its message lands on the page behind this dialog,
+    // so a refused save looked like a button that did nothing.
+    setBusy("save");
+    setEditorError("");
+    try {
+      await saveRetentionPolicyV2({ ...editor, activate: activateAfter });
+      if (!mounted.current) return;
       setEditor(null);
+      await refresh();
+      flash("ok", activateAfter ? "Policy saved and activated." : "Policy saved.", "policy");
       getRetentionRunsV2(15).then((r) => mounted.current && setRuns(r?.runs || [])).catch(() => {});
+    } catch (err) {
+      if (mounted.current) setEditorError(`Not saved: ${String(err?.message || err)}`);
+    } finally {
+      if (mounted.current) setBusy("");
     }
-  }, [editor, act]);
+  }, [editor, refresh, flash]);
 
   const levels = status?.levels || [];
   const db = status?.database || {};
@@ -465,12 +553,28 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
         {noPolicy ? (
           <div className={disk.warn ? "error" : "info-note"} style={{ marginTop: 10 }}>
             <strong>No retention policy is active — nothing is ever deleted.</strong>{" "}
-            At the current rate this stores about <strong>{fmtBytes(est.per_day_raw_bytes)} per day</strong>
-            {est.no_policy_year_bytes ? ` (${fmtBytes(est.no_policy_year_bytes)} per year)` : ""}.
+            {status ? (
+              <>
+                At the current rate this stores about <strong>{fmtBytes(est.per_day_raw_bytes)} per day</strong>
+                {est.no_policy_year_bytes ? ` (${fmtBytes(est.no_policy_year_bytes)} per year)` : ""}.
+              </>
+            ) : null}
             {status?.days_until_full
               ? ` This disk fills in roughly ${Math.round(status.days_until_full)} days.`
               : ""}
             {editable ? " Choose a policy below to keep the detail you need and average the rest." : ""}
+          </div>
+        ) : null}
+
+        {!status && statusError ? (
+          <div className="info-note" style={{ marginTop: 10 }}>
+            The storage figures have not answered yet ({statusError}); this page asks again
+            every 15 seconds.
+            {policiesLoaded
+              ? (active
+                ? ` The policy list has: "${active.name}" is the active policy.`
+                : " The policy list has: no policy is active.")
+              : ""}
           </div>
         ) : null}
 
@@ -527,11 +631,7 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
           </div>
         ) : null}
 
-        {note ? (
-          <div className={note.tone === "error" ? "error" : "info-note"} style={{ marginTop: 10 }}>
-            {note.text}
-          </div>
-        ) : null}
+        <PlacedNote note={note} place="storage" />
       </section>
 
       {/* ----------------------------------------------------- 2. POLICY */}
@@ -592,12 +692,25 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
                     onClick={() => openEditor(p)}>Edit</button>
                   <button className="btn btn-secondary btn-sm" disabled={!editable}
                     onClick={() => openEditor({ ...p, id: "", name: `${p.name} (copy)` })}>Duplicate</button>
-                  {!isActive ? (
-                    <button className="btn btn-danger btn-sm" disabled={!editable || !!busy}
-                      onClick={() => act("del", () => deleteRetentionPolicy(p.id), "Policy deleted.")}>
-                      Delete
-                    </button>
-                  ) : null}
+                  {/* Always offered. The server refuses to delete the policy
+                      in use, so for that one this turns retention off first -
+                      and says so before doing it. */}
+                  <button className="btn btn-danger btn-sm" disabled={!editable || !!busy}
+                    onClick={() => (isActive
+                      ? setConfirm({
+                        title: `Delete the active policy "${p.name}"?`,
+                        message: "This is the policy in use. Deleting it turns retention off: "
+                          + "nothing will be deleted from then on, and the database grows with "
+                          + "every reading until another policy is activated.\n\nNo data is "
+                          + "removed by deleting a policy.",
+                        onConfirm: () => act("del", async () => {
+                          await deactivateRetentionPolicy();
+                          return deleteRetentionPolicy(p.id);
+                        }, "Policy deleted — retention is off."),
+                      })
+                      : act("del", () => deleteRetentionPolicy(p.id), "Policy deleted."))}>
+                    Delete
+                  </button>
                 </span>
               </div>
             );
@@ -605,12 +718,28 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
           {!policies.length ? (
             <div className="trow">
               <span className="db-cell">—</span><span className="db-cell">—</span>
-              <span className="db-cell">No policies yet — start from a preset below</span>
+              <span className="db-cell">
+                {policiesLoaded
+                  ? "No policies yet — start from a preset below"
+                  : policiesError
+                    ? `The policy list has not answered (${policiesError}) — asking again`
+                    : "loading…"}
+              </span>
               <span className="db-cell">—</span><span className="db-cell">—</span>
             </div>
           ) : null}
         </div>
         </div>
+
+        <PlacedNote note={note} place="policy" />
+
+        {!options && optionsError ? (
+          <div className="info-note" style={{ marginTop: 12 }}>
+            The presets could not be loaded ({optionsError}). "New policy…" still works.
+            <button className="btn btn-secondary btn-sm" style={{ marginLeft: 10 }}
+              onClick={loadOptions}>Try again</button>
+          </div>
+        ) : null}
 
         {options?.presets?.length ? (
           <div style={{ marginTop: 12 }}>
@@ -666,7 +795,9 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
           report templates and licence — small enough to keep many.{" "}
           <strong>Full</strong> backups add the recorded history.
           {!active
-            ? " Automatic backups are OFF until you turn them on in a retention policy — nothing is written on its own."
+            ? (noPolicy
+              ? " Automatic backups are OFF until you turn them on in a retention policy — nothing is written on its own."
+              : "")
             : active.backups?.enabled
               ? ` Automatic: settings daily (keeping ${active.backups.config_daily_keep})${
                   active.backups.historian_weekly_keep
@@ -674,6 +805,8 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
                     : ""}.`
               : " Automatic backups are turned off in this policy."}
         </p>
+
+        <PlacedNote note={note} place="backups" />
 
         {status?.pending_restore ? (
           <div className="info-note" style={{ marginBottom: 10 }}>
@@ -824,7 +957,11 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
                   {Object.entries(purgePreview.results || {}).map(([k, v]) => (
                     <tr key={k}>
                       <td>{(PURGE_TARGETS.find((t) => t.key === k) || {}).label || k}</td>
-                      <td>{v.local === undefined ? "—" : fmtCount(v.local)}</td>
+                      <td>
+                        {v.error
+                          ? `could not be done: ${String(v.error).slice(0, 160)}`
+                          : v.local === undefined ? "—" : fmtCount(v.local)}
+                      </td>
                       <td>{describePurgeCloud(v.cloud)}</td>
                     </tr>
                   ))}
@@ -833,7 +970,9 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
               <div className="hint" style={{ fontSize: "0.8em", marginTop: 6 }}>
                 {purgePreview.dry_run
                   ? `Nothing has been deleted yet. Scope: ${purgePreview.tenant_id}.`
-                  : "Deleted."}
+                  : purgePreview.ok === false
+                    ? "Part of this could not be deleted — see the row that says why. The rest was deleted."
+                    : "Deleted."}
               </div>
             </div>
           ) : null}
@@ -873,6 +1012,7 @@ export default function RetentionPanel({ canEdit = false, isAdmin = false }) {
           options={options}
           estimate={estimate}
           estimateError={estimateError}
+          saveError={editorError}
           busy={busy === "save"}
           onPatch={patchDraft}
           onCancel={() => setEditor(null)}
@@ -978,8 +1118,8 @@ function buildActivationWarning(policy, status) {
 }
 
 /* ------------------------------------------------------- policy editor */
-function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, onCancel, onSave }) {
-  const resolutions = options?.resolutions || [];
+function PolicyEditor({ draft, options, estimate, estimateError, saveError, busy, onPatch, onCancel, onSave }) {
+  const resolutions = options?.resolutions?.length ? options.resolutions : FALLBACK_RESOLUTIONS;
   const aggregates = options?.aggregates || ["avg", "min", "max", "last", "first", "sum"];
   const rawKeep = splitDuration(draft.raw?.keep);
 
@@ -1005,6 +1145,9 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
           interval (an average, minimum, maximum…), which is far smaller but still
           charts and reports correctly. Data older than the last row is deleted.
           Change any number and the estimated size updates as you type.
+          The first row cannot be removed — every policy starts with a full-detail
+          window. Make it as short as you need instead; with no rows below it,
+          readings older than that window are simply deleted.
         </div>
 
         <div className="table backup-files-table">
@@ -1016,8 +1159,8 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
           <div className="trow">
             <span className="db-cell">
               Up to{" "}
-              <input type="number" min="1" style={{ width: 70 }} value={rawKeep.n}
-                onChange={(e) => onPatch((d) => { d.raw = { keep: joinDuration(e.target.value, rawKeep.unit) }; })} />
+              <KeepNumber value={rawKeep.n}
+                onCommit={(n) => onPatch((d) => { d.raw = { keep: joinDuration(n, rawKeep.unit) }; })} />
               {" "}
               <select style={{ width: 100 }} value={rawKeep.unit}
                 onChange={(e) => onPatch((d) => { d.raw = { keep: joinDuration(rawKeep.n, Number(e.target.value)) }; })}>
@@ -1029,7 +1172,9 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
             <span className="db-cell"><strong>Every reading (full detail)</strong></span>
             <span className="db-cell">as recorded</span>
             <span className="db-cell">{fmtBytes(estimate?.levels?.find((l) => l.key === "raw")?.bytes)}</span>
-            <span className="db-cell" />
+            <span className="db-cell muted" title="Every policy starts with a full-detail window. Shorten it instead of removing it.">
+              always first
+            </span>
           </div>
 
           {(draft.tiers || []).map((tier, idx) => {
@@ -1039,8 +1184,8 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
               <div className="trow" key={idx}>
                 <span className="db-cell">
                   Up to{" "}
-                  <input type="number" min="1" style={{ width: 70 }} value={keep.n}
-                    onChange={(e) => onPatch((d) => { d.tiers[idx].keep = joinDuration(e.target.value, keep.unit); })} />
+                  <KeepNumber value={keep.n}
+                    onCommit={(n) => onPatch((d) => { d.tiers[idx].keep = joinDuration(n, keep.unit); })} />
                   {" "}
                   <select style={{ width: 100 }} value={keep.unit}
                     onChange={(e) => onPatch((d) => { d.tiers[idx].keep = joinDuration(keep.n, Number(e.target.value)); })}>
@@ -1051,6 +1196,11 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
                   one value every{" "}
                   <select value={tier.resolution}
                     onChange={(e) => onPatch((d) => { d.tiers[idx].resolution = e.target.value; })}>
+                    {/* A saved value the list does not offer is still shown as
+                        itself, never as the first entry of the list. */}
+                    {resolutions.some((r) => r.label === tier.resolution) ? null : (
+                      <option value={tier.resolution}>{tier.resolution}</option>
+                    )}
                     {resolutions.map((r) => <option key={r.label} value={r.label}>{r.label}</option>)}
                   </select>
                 </span>
@@ -1097,7 +1247,9 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
         </div>
 
         {estimateError ? (
-          <div className="status error" style={{ marginTop: 10 }}>{estimateError}</div>
+          <div className="status error" style={{ marginTop: 10 }}>
+            The size could not be estimated: {estimateError}
+          </div>
         ) : null}
 
         <details style={{ marginTop: 14 }}>
@@ -1182,12 +1334,20 @@ function PolicyEditor({ draft, options, estimate, estimateError, busy, onPatch, 
           </div>
         </details>
 
+        {saveError ? (
+          <div className="status error" style={{ marginTop: 10 }}>{saveError}</div>
+        ) : null}
+
+        {/* Save is no longer held back by the estimate: an estimate that timed
+            out on a big store said nothing about the policy, and it left both
+            buttons dead. The server checks the policy on save and its answer
+            is shown here. */}
         <div className="row modal-actions" style={{ marginTop: 14 }}>
-          <button className="btn btn-primary" disabled={busy || !!estimateError}
+          <button className="btn btn-primary" disabled={busy}
             onClick={() => onSave(true)}>
             {busy ? "Saving…" : "Save and activate"}
           </button>
-          <button className="btn btn-secondary" disabled={busy || !!estimateError}
+          <button className="btn btn-secondary" disabled={busy}
             onClick={() => onSave(false)}>Save only</button>
           <button className="btn btn-danger" onClick={onCancel}>Cancel</button>
         </div>

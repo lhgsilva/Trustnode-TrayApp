@@ -111,6 +111,14 @@ ROLLUP_GRACE_S = _env_int("TRUSTNODE_RETENTION_GRACE_S", 120, 5, 86400)
 # a policy, when one is created, brings its own tiers and the same watermarks.
 NO_POLICY_ROLLUP_TIERS = {"tiers": [{"resolution": "1m"}, {"resolution": "1h"},
                                     {"resolution": "1d"}]}
+
+
+def _has_levels(policy: Optional[Dict[str, Any]]) -> bool:
+    """A policy that brings its own aggregate levels. One with none ("full
+    detail only") is treated like no policy for the ROLLUP: the charts still
+    read the standard minute/hour/day grains, and without them every wide
+    chart buckets raw rows on each refresh (CLAUDE.md 9)."""
+    return bool(policy and (policy.get("tiers") or []))
 # Disk guard thresholds.
 DISK_WARN_PCT = _env_int("TRUSTNODE_RETENTION_DISK_WARN_PCT", 15, 1, 90)
 DISK_EMERGENCY_PCT = _env_int("TRUSTNODE_RETENTION_DISK_EMERGENCY_PCT", 5, 1, 50)
@@ -503,6 +511,17 @@ CREATE TABLE IF NOT EXISTS retention_policy_v2 (
 """
 
 
+#: A policy save / activate / delete comes from the page, which gives up at
+#: 12 s. Waiting 15 s for SQLite meant a write that landed AFTER the page had
+#: reported a failure (CLAUDE.md 12). Refuse inside the window instead.
+PAGE_WRITE_WAIT_S = 6.0
+
+#: Marks that the installation default has been offered once, so deleting it
+#: does not bring it back at the next start.
+DEFAULT_POLICY_ID = "pol-default-week"
+_DEFAULT_SEED_MARK = ("__default_policy__", "seeded", "*")
+
+
 class RetentionStore:
     """All persistence for the engine. One private connection per call keeps
     lock scope tiny and avoids sharing a handle across threads."""
@@ -520,7 +539,7 @@ class RetentionStore:
             conn = sqlite3.connect(self.db_path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA busy_timeout=%d" % int(max(0.0, float(timeout)) * 1000))
             if not readonly:
                 # NORMAL keeps fsync cost low; the historian writer already runs
                 # the DB in WAL so this only applies to our own transactions.
@@ -578,7 +597,7 @@ class RetentionStore:
         """Insert or update. Validation happens in the caller (validate_policy)."""
         self.ensure_schema()
         now = _utc_now_text()
-        conn = self.connect()
+        conn = self.connect(timeout=PAGE_WRITE_WAIT_S)
         try:
             existing = conn.execute(
                 "SELECT version, created_utc, is_active FROM retention_policy_v2 WHERE id=?",
@@ -606,7 +625,7 @@ class RetentionStore:
         """Empty policy_id deactivates everything (the 'no policy' state)."""
         self.ensure_schema()
         now = _utc_now_text()
-        conn = self.connect()
+        conn = self.connect(timeout=PAGE_WRITE_WAIT_S)
         try:
             conn.execute("UPDATE retention_policy_v2 SET is_active=0")
             if policy_id:
@@ -622,9 +641,56 @@ class RetentionStore:
             conn.close()
         return self.get_active_policy()
 
+    def seed_default_policy(self) -> Optional[str]:
+        """Offer "full detail for one week" once per store.
+
+        Requested 2026-12-07: an installation with no forwarding database and
+        no policy keeps every reading for ever and fills the disk. A NEW
+        installation (no history yet) gets the default ACTIVE; a store that
+        already holds history gets it switched OFF - an update must never
+        start deleting a customer's data on its own. A store that already has
+        a policy of its own is left exactly as it is. Returns "active",
+        "inactive" or None (nothing done)."""
+        self.ensure_schema()
+        conn = self.connect(timeout=PAGE_WRITE_WAIT_S)
+        try:
+            if conn.execute(
+                    "SELECT 1 FROM historian_retention_state WHERE target_id=? AND tier_key=? "
+                    "AND tenant_id=?", _DEFAULT_SEED_MARK).fetchone():
+                return None
+            outcome: Optional[str] = None
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM retention_policy_v2 LIMIT 1").fetchone():
+                try:
+                    has_history = conn.execute(
+                        "SELECT 1 FROM historian_readings LIMIT 1").fetchone() is not None
+                except sqlite3.OperationalError:
+                    has_history = False          # no historian table yet: a new store
+                doc = validate_policy({
+                    "id": DEFAULT_POLICY_ID,
+                    "name": "Full detail for 1 week (default)",
+                    "raw": {"keep": "7d"},
+                    "tiers": [],
+                })
+                now = _utc_now_text()
+                conn.execute(
+                    "INSERT INTO retention_policy_v2 (id, name, policy_json, version, is_active, "
+                    "created_utc, updated_utc, updated_by) VALUES (?,?,?,?,?,?,?,?)",
+                    (doc["id"], doc["name"], json.dumps(doc), 1, 0 if has_history else 1,
+                     now, now, "installation default"))
+                outcome = "inactive" if has_history else "active"
+            conn.execute(
+                "INSERT OR IGNORE INTO historian_retention_state (target_id, tier_key, tenant_id, "
+                "last_run_utc, last_status) VALUES (?,?,?,?,?)",
+                _DEFAULT_SEED_MARK + (_utc_now_text(), outcome or "kept existing policies"))
+            conn.commit()
+            return outcome
+        finally:
+            conn.close()
+
     def delete_policy(self, policy_id: str) -> bool:
         self.ensure_schema()
-        conn = self.connect()
+        conn = self.connect(timeout=PAGE_WRITE_WAIT_S)
         try:
             cur = conn.execute("DELETE FROM retention_policy_v2 WHERE id=?", (policy_id,))
             conn.commit()
@@ -1373,6 +1439,13 @@ class RetentionEngine:
             self.store.ensure_schema()
         except Exception:
             pass
+        try:
+            seeded = self.store.seed_default_policy()
+            if seeded:
+                log.info("retention: installation default policy added (%s)", seeded)
+        except Exception as exc:
+            # Never a reason not to start; it is tried again at the next start.
+            log.warning("retention: default policy not added: %s", exc)
         self.backups = BackupManager(self.store, backup_dir_fn)
         self._boot_ready_fn = boot_ready_fn
         self._writer_busy_fn = writer_busy_fn
@@ -1412,9 +1485,11 @@ class RetentionEngine:
                 # while it runs) every time the Retention page was open. The
                 # id range is two index seeks; it over-counts only by rows a
                 # prune has removed from the middle, which is what the page
-                # is there to show anyway.
-                lo, hi = conn.execute(
-                    "SELECT MIN(id), MAX(id) FROM historian_readings").fetchone()
+                # is there to show anyway. Two STATEMENTS: SQLite seeks for a
+                # lone MIN or MAX but scans for both in one (2026-12-07,
+                # measured 3.0 s on 15M rows against 0.00 s for the pair).
+                lo = conn.execute("SELECT MIN(id) FROM historian_readings").fetchone()[0]
+                hi = conn.execute("SELECT MAX(id) FROM historian_readings").fetchone()[0]
                 rows = int(hi) - int(lo) + 1 if (lo is not None and hi is not None) else 0
             finally:
                 conn.close()
@@ -1533,12 +1608,12 @@ class RetentionEngine:
             if time.time() < self._paused_until:
                 return []
             policy = self.store.get_active_policy()
-            tiers = policy if policy is not None else NO_POLICY_ROLLUP_TIERS
+            tiers = policy if _has_levels(policy) else NO_POLICY_ROLLUP_TIERS
             out: List[Dict[str, Any]] = []
             # A few seconds of work per minute, never the whole minute: the
             # writer must own the lock most of the time, whatever is behind.
             deadline = time.time() + ROLLUP_WORK_PER_TICK_S
-            floor_ms = None if policy is not None else _now_ms() - NO_POLICY_BACKFILL_S * 1000
+            floor_ms = None if _has_levels(policy) else _now_ms() - NO_POLICY_BACKFILL_S * 1000
             for tenant in self.store.tenants():
                 out.extend(self._rollup_tenant(tiers, tenant, deadline, False, floor_ms=floor_ms))
                 if self._stop.is_set() or time.time() > deadline:
@@ -1662,10 +1737,21 @@ class RetentionEngine:
             deadline = started + max(60, int((policy.get("maintenance") or {}).get("max_run_minutes", 30)) * 60)
 
             # 1. ROLLUPS — always, they are cheap and they unlock pruning.
-            for tenant in tenants:
-                summary["rollups"].extend(self._rollup_tenant(policy, tenant, deadline, dry_run))
-                if self._stop.is_set() or time.time() > deadline:
-                    break
+            if _has_levels(policy):
+                for tenant in tenants:
+                    summary["rollups"].extend(self._rollup_tenant(policy, tenant, deadline, dry_run))
+                    if self._stop.is_set() or time.time() > deadline:
+                        break
+            else:
+                # Full detail only: the chart grains, bounded like the tick.
+                chart_deadline = min(deadline, started + ROLLUP_WORK_PER_TICK_S)
+                floor_ms = _now_ms() - NO_POLICY_BACKFILL_S * 1000
+                for tenant in tenants:
+                    summary["rollups"].extend(
+                        self._rollup_tenant(NO_POLICY_ROLLUP_TIERS, tenant, chart_deadline,
+                                            dry_run, floor_ms=floor_ms))
+                    if self._stop.is_set() or time.time() > chart_deadline:
+                        break
 
             # 2. PRUNE — only inside the window (unless catching up / forced).
             maint = policy.get("maintenance") or {}
@@ -2009,6 +2095,18 @@ class RetentionEngine:
                         "remaining": remaining, "before": _ms_to_sql(floor), "limit": reason})
             if deleted:
                 self._note("prune", tier="raw", tenant=tenant, deleted=deleted)
+            if not tiers:
+                # Full detail only: "anything older is removed" includes the
+                # chart grains built from it, or they grow without limit.
+                for chart_tier in NO_POLICY_ROLLUP_TIERS["tiers"]:
+                    res_s = int(parse_resolution(chart_tier.get("resolution")) or 0)
+                    if res_s <= 0 or self._stop.is_set() or time.time() > deadline:
+                        continue
+                    gone, left = self._delete_rollup(tenant, res_s, floor, deadline, pace, dry_run)
+                    if gone or left:
+                        out.append({"tier": self._tier_key(res_s), "tenant": tenant,
+                                    "deleted": gone, "remaining": left,
+                                    "before": _ms_to_sql(floor), "limit": reason})
 
         for idx, tier in enumerate(tiers):
             res_s = int(tier.get("resolution_s") or parse_resolution(tier.get("resolution")) or 0)
@@ -2168,8 +2266,13 @@ class RetentionEngine:
         return total
 
     def _delete_in(self, db_path: str, sql: str, params: Sequence[Any],
-                   deadline: float, pace: float) -> int:
+                   deadline: float, pace: float, cutoff_last: Optional[str] = None) -> int:
         """_delete_simple against a DIFFERENT file.
+
+        `cutoff_last` is bound AFTER the batch size, for a statement whose
+        cutoff follows its LIMIT. After every chunk the loop pauses at least
+        as long as the chunk held the file's write lock (2026-12-07: the
+        collector writes this file every cycle and waited behind the prune).
 
         2026-10-20: telemetry lives in trustnode_telemetry.db, not the app
         store, which is why `telemetry_cycles_keep` sat in the policy doing
@@ -2186,8 +2289,12 @@ class RetentionEngine:
                 conn = sqlite3.connect(db_path, timeout=10.0)
             except Exception:
                 return total
+            t0 = time.monotonic()
             try:
-                cur = conn.execute(sql, tuple(params) + (self._batch_size,))
+                bound = tuple(params) + (self._batch_size,)
+                if cutoff_last is not None:
+                    bound += (cutoff_last,)
+                cur = conn.execute(sql, bound)
                 n = max(0, int(cur.rowcount or 0))
                 conn.commit()
             except Exception:
@@ -2197,8 +2304,8 @@ class RetentionEngine:
             if n == 0:
                 break
             total += n
-            if pace:
-                time.sleep(pace)
+            held = time.monotonic() - t0
+            time.sleep(max(float(pace or 0.0), held))
         return total
 
     def _telemetry_db_path(self) -> str:
@@ -2460,23 +2567,65 @@ class RetentionEngine:
         c = cutoff_text("telemetry_cycles_keep")
         if c:
             tdb = self._telemetry_db_path()
-            n = self._delete_in(
-                tdb,
-                "DELETE FROM telemetry_samples_raw WHERE edge_record_id IN "
-                "(SELECT edge_record_id FROM telemetry_samples_raw "
-                " WHERE sample_ts_utc<? LIMIT ?)",
-                (c,), deadline, 0.005)
+            # 2026-12-07, caught by the gate: "WHERE sample_ts_utc<? LIMIT ?"
+            # has no index to use (the file indexes (gateway_id, sample_ts_utc)),
+            # so every chunk - and the final "nothing left" probe - SCANNED the
+            # 2.4 GB file inside a write transaction (1.5 s warm here, 10 s
+            # under load), and the collection cycle's own telemetry write
+            # waited behind it: four holes of 5-11 s in collection. Per
+            # gateway the same delete is an index search: 0.000 s probe,
+            # 0.014 s for a 5,000-row chunk. No new index: one more index on
+            # this table is paid on every cycle.
+            n = 0
+            for gw in self._telemetry_gateways(tdb):
+                n += self._delete_in(
+                    tdb,
+                    "DELETE FROM telemetry_samples_raw WHERE edge_record_id IN "
+                    "(SELECT edge_record_id FROM telemetry_samples_raw "
+                    " WHERE gateway_id=? AND sample_ts_utc<? ORDER BY sample_ts_utc LIMIT ?)",
+                    (gw, c), deadline, 0.005)
             if n:
                 out["telemetry_samples_raw"] = n
             # One audit row per sample, so it doubles the cost of keeping
-            # them. Same cutoff, same reason.
+            # them. Same cutoff, same reason. Rows arrive in id order, so the
+            # oldest N by primary key are the candidates; a chunk that finds
+            # none of them old enough ends the loop without a scan.
             n = self._delete_in(
                 tdb,
                 "DELETE FROM ingest_audit_log_local WHERE id IN "
-                "(SELECT id FROM ingest_audit_log_local WHERE ts_utc<? LIMIT ?)",
-                (c,), deadline, 0.005)
+                "(SELECT id FROM ingest_audit_log_local ORDER BY id LIMIT ?) AND ts_utc<?",
+                (), deadline, 0.005, cutoff_last=c)
             if n:
                 out["ingest_audit_log_local"] = n
+        return out
+
+    def _telemetry_gateways(self, db_path: str) -> List[str]:
+        """Every gateway with rows in the telemetry file.
+
+        One index seek per gateway ("the next gateway_id after this one"):
+        DISTINCT walks the whole covering index (2.2 s on the dev file).
+        """
+        if not db_path or not os.path.exists(db_path):
+            return []
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True, timeout=2.0)
+        except Exception:
+            return []
+        out: List[str] = []
+        try:
+            last = ""
+            while len(out) < 10_000:
+                row = conn.execute(
+                    "SELECT gateway_id FROM telemetry_samples_raw WHERE gateway_id > ? "
+                    "ORDER BY gateway_id LIMIT 1", (last,)).fetchone()
+                if not row or row[0] is None:
+                    break
+                last = str(row[0])
+                out.append(last)
+        except Exception:
+            pass
+        finally:
+            conn.close()
         return out
 
     # -- hygiene ----------------------------------------------------------
@@ -2772,7 +2921,12 @@ class RetentionEngine:
                 census = self._db_stats_cached()
                 raw_rows = census.get("raw_rows")
                 if raw_rows is None:
-                    raw_rows = int(conn.execute("SELECT COUNT(*) FROM historian_readings").fetchone()[0] or 0)
+                    # Two index seeks, as the census does - never a table count
+                    # on the thread that is answering the page. (One statement
+                    # for both is a scan, not two seeks - see _refresh_db_stats.)
+                    lo = conn.execute("SELECT MIN(id) FROM historian_readings").fetchone()[0]
+                    hi = conn.execute("SELECT MAX(id) FROM historian_readings").fetchone()[0]
+                    raw_rows = int(hi) - int(lo) + 1 if (lo is not None and hi is not None) else 0
                 roll_rows = int(conn.execute("SELECT COUNT(*) FROM historian_rollup").fetchone()[0] or 0)
                 if int(raw_rows) > 50000:
                     # Rollups and config are a small share while raw dominates.

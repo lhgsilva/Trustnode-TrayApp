@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DataFilterEditor from "../DataFilter/DataFilterEditor";
+import { buildTemplateCopy } from "./reportCopy.js";
+import { useOkNote } from "./okNote.jsx";
 import { describeDataFilter } from "../DataFilter/dataFilter.js";
 import {
   Area,
@@ -4024,6 +4026,8 @@ export function ReportTemplateDesigner({
     definition: { sections: [] },
   });
   const [savingState, setSavingState] = useState({ saving: false, error: "" });
+  const [okNote, flashOk] = useOkNote();
+  const [duplicating, setDuplicating] = useState(false);
   const [previewState, setPreviewState] = useState({ rendering: false, generatedId: "", error: "" });
   const [previewKey, setPreviewKey] = useState(0);
 
@@ -4161,13 +4165,43 @@ export function ReportTemplateDesigner({
         setSelectedId(saved.id);
       }
       await refreshTemplates();
-      onNotify({ type: "success", message: "Template saved" });
+      flashOk("Template saved");
     } catch (e) {
       setSavingState({ saving: false, error: String(e?.message || e) });
       onNotify({ type: "error", message: `Save failed: ${e?.message || e}` });
       return;
     }
     setSavingState({ saving: false, error: "" });
+  };
+
+  // 2026-12-07, asked: "we don't have an option to duplicate (fully) a
+  // report". Everything in the editor is saved as a NEW template under a
+  // "(copy)" name and opened; the template it was copied from is not
+  // written to.
+  const handleDuplicate = async () => {
+    if (!draft.id || duplicating) return;
+    setDuplicating(true);
+    try {
+      const res = await saveReportTemplate(buildTemplateCopy(draft, templates));
+      const saved = res?.template;
+      if (!saved?.id) throw new Error("the copy was not saved");
+      setDraft({
+        id: saved.id,
+        name: saved.name || "",
+        description: saved.description || "",
+        definition: {
+          ...(saved?.definition || {}),
+          sections: Array.isArray(saved?.definition?.sections)
+            ? saved.definition.sections : [],
+        },
+      });
+      setSelectedId(saved.id);
+      await refreshTemplates();
+      flashOk(`Duplicated as "${saved.name}" - you are now editing the copy.`);
+    } catch (e) {
+      onNotify({ type: "error", message: `Duplicate failed: ${e?.message || e}` });
+    }
+    setDuplicating(false);
   };
 
   const handleDelete = async () => {
@@ -4177,7 +4211,7 @@ export function ReportTemplateDesigner({
       await deleteReportTemplate(draft.id);
       await refreshTemplates();
       startNew();
-      onNotify({ type: "success", message: "Template deleted" });
+      flashOk("Template deleted");
     } catch (e) {
       onNotify({ type: "error", message: `Delete failed: ${e?.message || e}` });
     }
@@ -4257,10 +4291,7 @@ export function ReportTemplateDesigner({
       const data = JSON.parse(text);
       const res = await importReportTemplates(data);
       const count = Number(res?.count || 0);
-      onNotify({
-        type: "success",
-        message: count > 0 ? `Imported ${count} template${count === 1 ? "" : "s"}` : "No templates imported",
-      });
+      flashOk(count > 0 ? `Imported ${count} template${count === 1 ? "" : "s"}` : "No templates imported");
       const list = await refreshTemplates();
       const first = Array.isArray(res?.imported) && res.imported[0];
       // refreshTemplates returns null when the re-read FAILED (as opposed to
@@ -4480,11 +4511,18 @@ export function ReportTemplateDesigner({
               onChange={handleImportFile}
             />
             {draft.id ? (
+              <button type="button" className="btn btn-secondary" onClick={handleDuplicate} disabled={duplicating}
+                title="Save everything in this template as a new one; this template is not changed">
+                {duplicating ? "Duplicating…" : "Duplicate"}
+              </button>
+            ) : null}
+            {draft.id ? (
               <button type="button" className="btn btn-danger" onClick={handleDelete}>Delete</button>
             ) : null}
           </div>
         )}
       >
+        {okNote}
         {/* A failed read must never look like "this install has no
             templates". Say which it is, and let the operator retry now
             instead of waiting out the backoff (2026-10-07). */}

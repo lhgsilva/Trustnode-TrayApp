@@ -1,0 +1,302 @@
+# -*- coding: utf-8 -*-
+"""An Allen-Bradley fault is said once, by name, and the worker backs off.
+
+2026-12-07, from a customer edge (backend.log): a controller answered the
+worker with an EMPTY tag table. The read path did not notice - it skipped its
+own presence check ("if known_tags:"), asked pycomm3 to read 236 tags that it
+could not resolve, and pycomm3 logged a traceback for every one of them,
+every second, on two routes, while the worker closed the session and uploaded
+the whole symbol table again on the next cycle. ~100 KB/s into backend.log,
+a new connection a second, and the only line that said why was pycomm3's.
+
+Each check here fails on the code as it was. A fake pycomm3/pylogix stands in
+for the drivers - no PLC, no network - and the worker runs on a throwaway
+store, never the live one.
+
+    python scripts/test_ab_fault_path.py
+"""
+from __future__ import annotations
+
+import io
+import logging
+import os
+import sys
+import tempfile
+import types
+from types import SimpleNamespace
+
+_TMP = tempfile.mkdtemp(prefix="tn_abfault_")
+os.environ["TRUSTNODE_APP_STORE_PATH"] = os.path.join(_TMP, "store.db")
+os.environ["TRUSTNODE_DATA_DIR"] = _TMP
+os.environ["TRUSTNODE_SKIP_DOTENV"] = "1"
+os.environ["TRUSTNODE_BOOT_INTEGRITY_CHECK"] = "never"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "backend"))
+
+PASS, FAIL = [], []
+
+
+def check(name, ok, detail=""):
+    (PASS if ok else FAIL).append(name)
+    print("  %-66s %s%s" % (name, "PASS" if ok else "FAIL",
+                            ("  - " + str(detail)[:220]) if (not ok and detail) else ""))
+
+
+# ----------------------------------------------------------------- fakes
+class FakeLogix:
+    """pycomm3.LogixDriver as the worker uses it: constructed per route,
+    open() uploads the tag table, read(*tags) answers one Tag per name."""
+    instances: list = []
+    read_calls: list = []
+    tags_table: dict = {}
+    info_table: dict = {}
+    open_error: Exception | None = None
+
+    def __init__(self, path, init_tags=True, init_program_tags=False):
+        self.path = path
+        self._cfg = {}
+        self._sock = None
+        self.tags = {}
+        self.info = {}
+        FakeLogix.instances.append(self)
+
+    def open(self):
+        if FakeLogix.open_error is not None:
+            raise FakeLogix.open_error
+        self.tags = dict(FakeLogix.tags_table)
+        self.info = dict(FakeLogix.info_table)
+
+    def close(self):
+        pass
+
+    def read(self, *tags):
+        FakeLogix.read_calls.append(list(tags))
+        return [SimpleNamespace(tag=t, value=1.5, type="REAL", error=None) for t in tags]
+
+
+class FakePylogix:
+    """pylogix.PLC: Read() fails with a message that names its slot."""
+    def __init__(self):
+        self.IPAddress = ""
+        self.ProcessorSlot = 0
+
+    def Read(self, tags):
+        raise RuntimeError("slot %d: Unconnected_Send route failed" % self.ProcessorSlot)
+
+    def Close(self):
+        pass
+
+
+def reset_fakes(tags=None, info=None, open_error=None):
+    FakeLogix.instances = []
+    FakeLogix.read_calls = []
+    FakeLogix.tags_table = dict(tags or {})
+    FakeLogix.info_table = dict(info or {})
+    FakeLogix.open_error = open_error
+
+
+_pycomm3 = types.ModuleType("pycomm3")
+_pycomm3.LogixDriver = FakeLogix
+sys.modules["pycomm3"] = _pycomm3
+sys.modules["pylogix"] = None  # type: ignore[assignment]   # "pylogix unavailable", cleanly
+
+
+def atom(dt):
+    return {"tag_name": "", "tag_type": "atomic", "data_type": dt, "dim": 0, "dimensions": [0, 0, 0]}
+
+
+def udt(name, members, dims=None):
+    return {"tag_name": "", "tag_type": "struct",
+            "data_type": {"name": name, "internal_tags": members},
+            "dim": 1 if dims else 0, "dimensions": dims or [0, 0, 0]}
+
+
+RIG1_INFO = {"name": "RIG1_CPU", "revision": {"major": 33, "minor": 11}, "keyswitch": "REMOTE RUN",
+             "programs": {"MainProgram": {}, "Safety": {}}}
+RIG1_TAGS = {
+    "Trustnode": udt("TN_Status", {
+        "Status": atom("DINT"),
+        "Result": {"tag_type": "struct", "data_type": {"name": "TN_Result",
+                   "internal_tags": {"Value": atom("REAL"), "Ok": atom("BOOL")}}, "array": 0},
+    }),
+    "SimREAL": {**atom("REAL"), "dim": 1, "dimensions": [10, 0, 0]},
+    "R2_TRUNODE_RESULTS": udt("TN_Result", {"Value": atom("REAL")}, dims=[8, 0, 0]),
+    "Program:MainProgram.Count": atom("DINT"),
+}
+
+
+def make_worker(tags):
+    from app.models import GatewayConfig
+    from app.services.plc_manager import GatewayWorker
+    cfg = GatewayConfig(gateway_type="allen_bradley", plc_ip="192.168.0.1", interval_ms=1000, tags=list(tags))
+    sink = {"id": "local-sqlite-default", "engine": "sqlite",
+            "sqlite_path": os.path.join(_TMP, "sink.db"), "table": "plc_readings"}
+    return GatewayWorker("gw-rig1", cfg, db_sink=sink, db_sinks=[sink])
+
+
+def main() -> int:
+    print("Allen-Bradley: a fault is said by name, once, and the worker backs off")
+    from app.services import plc_manager
+
+    gw_log = logging.getLogger("trustnode.gateway")
+    gw_log.setLevel(logging.INFO)
+    captured = io.StringIO()
+    handler = logging.StreamHandler(captured)
+    handler.setLevel(logging.INFO)
+    gw_log.addHandler(handler)
+
+    def read_or_error(w):
+        try:
+            return w._read_from_allen_bradley(), None
+        except Exception as exc:                                  # noqa: BLE001
+            return None, str(exc)
+
+    # ------------------------------------------------ 1+2: the empty table
+    print("\nthe controller answers with no controller-scoped tags")
+    reset_fakes(tags={}, info=RIG1_INFO)
+    w = make_worker(["Trustnode.Status", "SimREAL[3]", "R2_TRUNODE_RESULTS[0].Value"])
+    readings, err = read_or_error(w)
+    check("the cycle fails with one clear reason", readings is None and err is not None
+          and "returned no controller-scoped tags" in err, err)
+    check("  which names the controller and its programs",
+          err is not None and "RIG1_CPU" in err and "MainProgram" in err, err)
+    check("  before any tag is read (no per-tag traceback storm)",
+          FakeLogix.read_calls == [], "%d read call(s)" % len(FakeLogix.read_calls))
+    log_text = captured.getvalue()
+    check("the connect is logged once, with name, revision, keyswitch, tag count",
+          "RIG1_CPU" in log_text and "33.11" in log_text and "REMOTE RUN" in log_text
+          and "tags=0" in log_text, log_text[-300:])
+    check("  and the program list", "MainProgram" in log_text and "Safety" in log_text, log_text[-300:])
+
+    # ------------------------------------------------ 6: spelling
+    print("\nconfigured names in another case than the controller's")
+    reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO)
+    captured.truncate(0); captured.seek(0)
+    want = ["Trustnode.Status", "Trustnode.Result.Value", "SimREAL[3]", "SimREAL[4]",
+            "R2_TRUNODE_RESULTS[2].Value", "Program:MainProgram.Count"]
+    w = make_worker(["trustnode.status", "TRUSTNODE.result.VALUE", "simreal[3]", "SimREAL[4]",
+                     "r2_trunode_results[2].value", "Program:MainProgram.Count"])
+    readings, err = read_or_error(w)
+    check("the read goes to the controller in the controller's spelling",
+          err is None and FakeLogix.read_calls and FakeLogix.read_calls[-1] == want,
+          err or (FakeLogix.read_calls[-1] if FakeLogix.read_calls else "no read"))
+    check("  and the readings keep the configured names",
+          readings is not None and [r.tag_name for r in readings] == w.config.tags,
+          [r.tag_name for r in (readings or [])])
+    check("  all GOOD", readings is not None and all(r.quality >= 192 for r in readings))
+
+    reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO)
+    w = make_worker(want)
+    readings, err = read_or_error(w)
+    check("names that already match are sent exactly as configured",
+          err is None and FakeLogix.read_calls and FakeLogix.read_calls[-1] == want,
+          err or FakeLogix.read_calls)
+
+    reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO)
+    w = make_worker(["Trustnode.Status", "R2_TRUODE_RESULTS[0].Value"])
+    readings, err = read_or_error(w)
+    check("a name the controller does not have is still refused, by name",
+          err is not None and "R2_TRUODE_RESULTS" in err and "not found" in err, err)
+    check("  without a read", FakeLogix.read_calls == [], FakeLogix.read_calls)
+
+    # ------------------------------------------------ 5: pylogix names every slot
+    print("\npycomm3 cannot connect and pylogix fails on every slot")
+    _pl = types.ModuleType("pylogix")
+    _pl.PLC = FakePylogix
+    sys.modules["pylogix"] = _pl
+    reset_fakes(open_error=ConnectionError("[Errno 10061] connection refused"))
+    w = make_worker(["Trustnode.Status"])
+    readings, err = read_or_error(w)
+    check("the error names the fault on slot 0", err is not None and "slot 0:" in err, err)
+    check("  and on slot 1", err is not None and "slot 1:" in err, err)
+    check("  and pycomm3's connect error", err is not None and "10061" in err, err)
+    sys.modules["pylogix"] = None  # type: ignore[assignment]
+
+    # ------------------------------------------------ 4: backoff
+    print("\nthe controller refuses every connection for a minute")
+    real_time = plc_manager.time
+    clock = {"now": 1000.0}
+    fake_time = types.SimpleNamespace(**{k: getattr(real_time, k) for k in dir(real_time) if not k.startswith("__")})
+    fake_time.monotonic = lambda: clock["now"]
+    plc_manager.time = fake_time
+    try:
+        reset_fakes(open_error=ConnectionError("[Errno 10061] connection refused"))
+        w = make_worker(["Trustnode.Status"])
+        errors = []
+        for second in range(60):                       # one cycle a second, as the loop runs
+            clock["now"] = 1000.0 + second
+            _, err = read_or_error(w)
+            errors.append(err or "")
+        attempts = len(FakeLogix.instances)
+        check("connects are attempted a handful of times, not sixty",
+              0 < attempts <= 16, "%d LogixDriver(s) built in 60 s (two routes per attempt)" % attempts)
+        waiting = [e for e in errors if "next attempt in" in e]
+        check("a skipped cycle says it is waiting, and for how long",
+              len(waiting) >= 40, "%d of 60 cycles said so; last: %s" % (len(waiting), errors[-1][:160]))
+        check("  and still names the device's error", all("10061" in e for e in waiting),
+              next((e for e in waiting if "10061" not in e), ""))
+        check("the wait never exceeds 30 s",
+              all(not e or "next attempt in" not in e or int(e.split("next attempt in")[1].split("s")[0].strip() or 0) <= 30
+                  for e in errors), errors[-1][:160])
+
+        # The controller comes back: the next due attempt succeeds and resets the schedule.
+        FakeLogix.open_error = None
+        FakeLogix.tags_table = dict(RIG1_TAGS)
+        FakeLogix.info_table = dict(RIG1_INFO)
+        clock["now"] = 1000.0 + 60 + 30
+        readings, err = read_or_error(w)
+        check("when the controller answers again the cycle succeeds", err is None and readings, err)
+        before = len(FakeLogix.instances)
+        w._close_ab_pycomm3_client()
+        FakeLogix.open_error = ConnectionError("[Errno 10061] connection refused")
+        clock["now"] += 1
+        read_or_error(w)
+        check("  and a new fault is attempted at once (schedule was reset)",
+              len(FakeLogix.instances) > before, "%d -> %d" % (before, len(FakeLogix.instances)))
+    finally:
+        plc_manager.time = real_time
+
+    src = io.open(os.path.join(ROOT, "backend", "app", "services", "plc_manager.py"), encoding="utf-8").read()
+    i = src.find("Restarted by supervisor watchdog after")
+    check("a watchdog restart keeps the device's error beside its own text",
+          i > 0 and "_ab_last_error" in src[i - 600:i + 600], "the restart overwrites last_error with its own line only")
+
+    # ------------------------------------------------ 3: pycomm3's own log
+    print("\npycomm3's per-tag tracebacks")
+    import app.main  # noqa: F401  - the logging setup lives at import
+    root_stream = io.StringIO()
+    root_handlers = logging.getLogger().handlers
+    saved = [(h, h.stream) for h in root_handlers if isinstance(h, logging.StreamHandler)]
+    for h, _ in saved:
+        h.stream = root_stream
+    try:
+        lg = logging.getLogger("pycomm3.logix_driver.LogixDriver")
+        try:
+            raise KeyError("R2_TRUODE_RESULTS")
+        except KeyError:
+            lg.exception("Failed to parse tag request: R2_TRUODE_RESULTS[0].Value")
+        lg.error("Skipping making request for R2_TRUODE_RESULTS[0].Value, error: Tag doesn't exist")
+        logging.getLogger("trustnode.gateway").warning("cycle-error gateway=gw-rig1 still reaches the log")
+    finally:
+        for h, s in saved:
+            h.stream = s
+    out = root_stream.getvalue()
+    check("pycomm3's per-tag error lines do not reach backend.log",
+          "Failed to parse tag request" not in out and "Skipping making request" not in out, out[:200])
+    check("  our own warning still does", "cycle-error gateway=gw-rig1" in out, out[:200])
+
+    print()
+    print("RESULT: %s" % ("PASS" if not FAIL else "FAIL - " + ", ".join(FAIL)))
+    return 0 if not FAIL else 2
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except Exception as exc:                                       # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print("  the test itself failed: %r" % (exc,))
+        print("\nRESULT: FAIL")
+        code = 2
+    sys.exit(code)

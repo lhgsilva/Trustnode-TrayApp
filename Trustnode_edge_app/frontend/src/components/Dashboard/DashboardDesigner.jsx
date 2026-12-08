@@ -27,7 +27,7 @@ import {
   getWidgetMeta,
   newWidgetId,
 } from "./widgetRegistry";
-import { compactWidgets, findFirstFreeSpot, normalizeWidgets, packWidgetsReadingOrder, previewDropRect, reflowWidgetsForMove, reflowWidgetsForMoveToPoint, reflowWidgetsForResize } from "./layoutUtils";
+import { clampCarouselSeconds, compactWidgets, DASHBOARD_CAROUSEL_MAX_S, DASHBOARD_CAROUSEL_MIN_S, findFirstFreeSpot, normalizeWidgets, packWidgetsReadingOrder, previewDropRect, reflowWidgetsForMove, reflowWidgetsForMoveToPoint, reflowWidgetsForResize } from "./layoutUtils";
 import { formatSeriesValue, formatWidgetValue } from "./dashboardAnalytics";
 import { DASHBOARD_GRID_VIRTUAL_ROWS } from "./widgetRegistry";
 import { materializePowerDashboardPayload } from "./powerDashboardTemplate";
@@ -1095,8 +1095,7 @@ export function DashboardDesigner({
   });
   const [carouselIntervalSec, setCarouselIntervalSec] = useState(() => {
     try {
-      const raw = Number(localStorage.getItem(DASHBOARD_CAROUSEL_INTERVAL_KEY) || 0);
-      return Number.isFinite(raw) && raw >= 5 ? raw : 30;
+      return clampCarouselSeconds(localStorage.getItem(DASHBOARD_CAROUSEL_INTERVAL_KEY));
     } catch { return 30; }
   });
   useEffect(() => {
@@ -1363,7 +1362,7 @@ export function DashboardDesigner({
   useEffect(() => {
     if (!carouselEnabled) return;
     if (!Array.isArray(profiles) || profiles.length < 2) return;
-    const intervalMs = Math.max(5, Number(carouselIntervalSec) || 30) * 1000;
+    const intervalMs = clampCarouselSeconds(carouselIntervalSec) * 1000;
     let cancelled = false;
     const tick = () => {
       if (cancelled) return;
@@ -4458,14 +4457,14 @@ export function DashboardDesigner({
                   <span>Switch every</span>
                   <input
                     type="number"
-                    min="5"
-                    max="3600"
-                    step="5"
+                    min={DASHBOARD_CAROUSEL_MIN_S}
+                    max={DASHBOARD_CAROUSEL_MAX_S}
+                    step="1"
                     value={carouselIntervalSec ?? 30}
-                    onChange={(e) => {
-                      const v = Number(e.target.value || 30);
-                      setCarouselIntervalSec(Math.max(5, Math.min(3600, Number.isFinite(v) ? v : 30)));
-                    }}
+                    // The limit is applied on leaving the field, not on every
+                    // key: clamping while typing turned "10" into "2" then "20".
+                    onChange={(e) => setCarouselIntervalSec(e.target.value)}
+                    onBlur={(e) => setCarouselIntervalSec(clampCarouselSeconds(e.target.value))}
                   />
                   <span>seconds</span>
                 </label>
@@ -4476,7 +4475,7 @@ export function DashboardDesigner({
                 </div>
               ) : carouselEnabled ? (
                 <div className="dashboard-config-meta" style={{ color: "var(--teal, #14a89a)" }}>
-                  Carousel running — switching profile every {Number(carouselIntervalSec) || 30}s.
+                  Carousel running — switching profile every {clampCarouselSeconds(carouselIntervalSec)}s.
                 </div>
               ) : null}
             </section>

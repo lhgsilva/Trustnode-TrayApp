@@ -32,6 +32,15 @@ from app.tenant import get_current_tenant, normalize_tenant_id
 #: every query.
 _CONN_TLS = threading.local()
 
+#: Store inspector (get_inspector_snapshot). A table whose highest rowid is
+#: at most this many is counted exactly; above it the rowid span is reported
+#: as an approximate figure. The snapshot is kept for the TTL so the pages
+#: that poll it share one walk. A table without a rowid is counted under the
+#: budget and reported as unknown when that runs out.
+INSPECTOR_EXACT_COUNT_MAX_ID = 100_000
+INSPECTOR_CACHE_TTL_S = 5.0
+INSPECTOR_COUNT_BUDGET_S = 0.5
+
 
 class StoreBusy(sqlite3.OperationalError):
     """A write could not reach the store's writer within the time a caller
@@ -205,6 +214,10 @@ class AppStore:
         # park (lock never released, zero open sockets). RLock makes
         # same-thread re-entry legal; cross-thread semantics are unchanged.
         self._lock = threading.RLock()
+        # The store inspector runs one walk at a time and keeps its last
+        # answer for a moment (get_inspector_snapshot).
+        self._inspector_lock = threading.Lock()
+        self._inspector_cache: Dict[str, Any] = {"at": 0.0, "value": None, "lim": 0}
         # Historian telemetry (PLC writes + cloud-outbox reads + the live
         # latest-value cache) runs on a SEPARATE lock from config/scope/DB
         # state. The PLC writes ~5 rows/sec and the outbox flush fires every
@@ -7721,10 +7734,99 @@ class AppStore:
         }
 
     def get_inspector_snapshot(self, preview_limit: int = 10) -> Dict[str, Any]:
-        tenant_id = self._current_tenant_id()
+        """The Database Overview's picture of the store: one walk at a time.
+
+        2026-12-07, from a customer edge with 95M readings: this counted every
+        table with COUNT(*) for every caller - the overview page, /sync/status
+        every few seconds, the sync health probe - with nothing stopping four
+        of them walking the historian at once. The page showed 0 B and
+        /sync/status answered after 40 minutes. Measured on a 15M-row store:
+        COUNT(*) 1.7 s, one MIN/MAX statement 3.0 s; the id seeks 0.00 s.
+
+        Now the figures are built once, kept for INSPECTOR_CACHE_TTL_S, and a
+        caller who arrives while another is measuring gets the last answer
+        instead of starting a second walk. Only the first caller ever waits.
+        """
         lim = max(1, min(int(preview_limit or 10), 100))
+
+        def _fresh() -> Dict[str, Any] | None:
+            c = self._inspector_cache
+            v = c.get("value")
+            if (v is not None and int(c.get("lim") or 0) >= lim
+                    and (time.monotonic() - float(c.get("at") or 0.0)) < INSPECTOR_CACHE_TTL_S):
+                return dict(v, tenant_id=self._current_tenant_id())
+            return None
+
+        hit = _fresh()
+        if hit is not None:
+            return hit
+        if not self._inspector_lock.acquire(timeout=0.0):
+            if self._inspector_cache.get("value") is not None:
+                return dict(self._inspector_cache["value"], tenant_id=self._current_tenant_id())
+            self._inspector_lock.acquire()
+        try:
+            hit = _fresh()
+            if hit is not None:
+                return hit
+            value = self._build_inspector_snapshot(lim)
+            self._inspector_cache = {"at": time.monotonic(), "value": value, "lim": lim}
+            return dict(value)
+        finally:
+            self._inspector_lock.release()
+
+    @staticmethod
+    def _inspector_rows(conn: sqlite3.Connection, table: str) -> tuple[int | None, bool]:
+        """(rows, approximate) for one table, without walking a big one.
+
+        A rowid table's highest rowid is one seek. Below
+        INSPECTOR_EXACT_COUNT_MAX_ID the table is small enough to count
+        exactly; above it the rowid span stands in (it over-counts only by
+        rows a prune has removed). A table with no rowid is counted under a
+        time budget and reported as unknown when that runs out.
+        """
+        try:
+            hi = conn.execute(f'SELECT MAX(rowid) FROM "{table}"').fetchone()[0]
+        except sqlite3.Error:
+            hi = None                                   # WITHOUT ROWID
+        if hi is not None and int(hi) > INSPECTOR_EXACT_COUNT_MAX_ID:
+            lo = conn.execute(f'SELECT MIN(rowid) FROM "{table}"').fetchone()[0]
+            return (int(hi) - int(lo) + 1 if lo is not None else 0), True
+        deadline = time.monotonic() + INSPECTOR_COUNT_BUDGET_S
+        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 20000)
+        try:
+            return int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]), False
+        except sqlite3.OperationalError:
+            return None, True                           # interrupted: too big to count here
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    def _build_inspector_snapshot(self, lim: int) -> Dict[str, Any]:
+        tenant_id = self._current_tenant_id()
         db_exists = os.path.exists(self._db_path)
-        db_size = os.path.getsize(self._db_path) if db_exists else 0
+        # 2026-12-07, reported: "the database overview page is not showing
+        # the real size of the local databases". It reported the main file
+        # alone. Measured on a dev install: 836 MB shown, 3,130 MB on disk -
+        # the collection telemetry file (2,261 MB) and the write-ahead logs
+        # were not counted. Every file the local databases keep is listed,
+        # and the size is their sum. (Same telemetry path rule as the
+        # retention usage view: beside the store.)
+        telemetry_path = os.path.join(os.path.dirname(self._db_path), "trustnode_telemetry.db")
+        db_files: list[Dict[str, Any]] = []
+        for label, path in (
+            ("App store (configuration, history, logs, reports)", self._db_path),
+            ("App store - write-ahead log", self._db_path + "-wal"),
+            ("App store - shared memory", self._db_path + "-shm"),
+            ("Collection telemetry", telemetry_path),
+            ("Collection telemetry - write-ahead log", telemetry_path + "-wal"),
+            ("Collection telemetry - shared memory", telemetry_path + "-shm"),
+        ):
+            try:
+                db_files.append({"label": label, "path": path,
+                                 "size_bytes": int(os.path.getsize(path))})
+            except OSError:
+                pass                      # not there (a WAL after a clean close)
+        db_main_size = os.path.getsize(self._db_path) if db_exists else 0
+        db_size = sum(f["size_bytes"] for f in db_files) or db_main_size
         tables: list[Dict[str, Any]] = []
         domains: list[Dict[str, Any]] = []
         outbox_status: Dict[str, int] = {"pending": 0, "failed": 0, "sent": 0, "other": 0}
@@ -7754,17 +7856,18 @@ class AppStore:
             ).fetchall()
             for r in table_rows:
                 table_name = str(r["name"])
-                row_count = 0
                 try:
-                    row = conn.execute(f'SELECT COUNT(*) AS c FROM "{table_name}"').fetchone()
-                    row_count = int(row["c"] if row else 0)
+                    row_count, approximate = self._inspector_rows(conn, table_name)
                 except Exception:
-                    row_count = -1
-                tables.append({"name": table_name, "rows": row_count})
+                    row_count, approximate = -1, False
+                entry: Dict[str, Any] = {"name": table_name, "rows": row_count}
+                if approximate:
+                    entry["rows_estimated"] = True
+                tables.append(entry)
                 if table_name == "historian_readings":
-                    data_sync["local_historian_rows"] = max(0, row_count)
+                    data_sync["local_historian_rows"] = max(0, row_count or 0)
                 if table_name == "app_logs":
-                    data_sync["local_log_rows"] = max(0, row_count)
+                    data_sync["local_log_rows"] = max(0, row_count or 0)
 
             domain_rows = conn.execute(
                 """
@@ -7889,6 +7992,8 @@ class AppStore:
             "db_path": self._db_path,
             "db_exists": db_exists,
             "db_size_bytes": int(db_size),
+            "db_main_size_bytes": int(db_main_size),
+            "db_files": db_files,
             "disk_total_bytes": disk_total,
             "disk_free_bytes": disk_free,
             "disk_used_pct": (round((disk_total - disk_free) / disk_total * 100, 1)

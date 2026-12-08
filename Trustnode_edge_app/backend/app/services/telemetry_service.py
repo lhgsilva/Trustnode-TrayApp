@@ -105,8 +105,15 @@ class TelemetryService:
     def _canonical_json(payload: Dict[str, Any]) -> str:
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+    #: How long the COLLECTION CYCLE's own telemetry write waits for the file's
+    #: write lock. 2026-12-07: at the default 10 s a retention prune holding
+    #: the lock stalled collection for 11 s a cycle, four cycles running. A
+    #: write that cannot get the file in a second fails fast; charts and the
+    #: historian are unaffected and the cloud outbox re-syncs from them.
+    CYCLE_WRITE_TIMEOUT_S = 1.0
+
+    def _connect(self, timeout: float = 10.0) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -514,7 +521,7 @@ class TelemetryService:
 
         with self._lock:
             try:
-                with self._connect() as conn:
+                with self._connect(timeout=self.CYCLE_WRITE_TIMEOUT_S) as conn:
                     conn.isolation_level = None
                     conn.execute("BEGIN")
                     seq = self._gateway_next_seq(conn, gateway_id)
@@ -656,7 +663,9 @@ class TelemetryService:
                     return True, None, edge_record_id
             except Exception as exc:
                 try:
-                    with self._connect() as conn2:
+                    # The audit row goes into the same file that just refused
+                    # us; at the default 10 s this wait doubled the stall.
+                    with self._connect(timeout=self.CYCLE_WRITE_TIMEOUT_S) as conn2:
                         self._audit(
                             conn2,
                             actor_type="device",

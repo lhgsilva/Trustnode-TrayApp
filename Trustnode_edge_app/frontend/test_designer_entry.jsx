@@ -14,6 +14,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { DashboardDesigner } from "./src/components/Dashboard/DashboardDesigner.jsx";
 import { ReportTemplateDesigner } from "./src/components/Reports/ReportTemplateDesigner.jsx";
+import RetentionPanel from "./src/components/Retention/RetentionPanel.jsx";
 
 const noop = () => {};
 const empty = async () => [];
@@ -113,5 +114,8 @@ function ReportsHarness() {
 
 const host = document.getElementById("root");
 createRoot(host).render(
-  window.__harness === "reports" ? <ReportsHarness /> : <Harness />);
+  window.__harness === "reports" ? <ReportsHarness />
+    // Backup & Retention, as an admin (test_retention_page.mjs).
+    : window.__harness === "retention" ? <RetentionPanel canEdit isAdmin />
+      : <Harness />);
 window.__mounted = true;

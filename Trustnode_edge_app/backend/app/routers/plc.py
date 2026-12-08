@@ -627,8 +627,19 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
                 def _array_dims(tag: dict) -> list[int]:
                     raw = tag.get("dimensions") or tag.get("dim") or []
                     if not isinstance(raw, (list, tuple)):
-                        return []
-                    return [int(d) for d in raw if isinstance(d, (int, float)) and int(d) > 0]
+                        raw = []
+                    dims = [int(d) for d in raw if isinstance(d, (int, float)) and int(d) > 0]
+                    if dims:
+                        return dims
+                    # 2026-12-07: a controller tag carries "dimensions", but
+                    # a MEMBER of a UDT does not - pycomm3 gives it
+                    # "array": N (0 when it is not an array). Reading only
+                    # "dimensions" meant an array inside a UDT was offered
+                    # as one row and its elements never were.
+                    n = tag.get("array")
+                    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                        return [n]
+                    return []
 
                 def _enumerate_indexed_names(base: str, dims: list[int]) -> list[str]:
                     """SimREAL with dims=[10] -> SimREAL[0]..SimREAL[9].
@@ -758,16 +769,28 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
                         seen.add(nm); candidates.append(nm)
                         if len(candidates) >= max_tags:
                             break
-                    # A SCALAR struct also offers its members. The bare name
-                    # was already emitted by _enumerate_indexed_names above
-                    # (dims is empty, so it returns [base]), and it stays -
-                    # reading the whole UDT at once is still legitimate.
-                    if is_struct and not dims and len(candidates) < max_tags:
-                        for nm in _expand_struct(base, td):
-                            if nm in seen:
-                                continue
-                            seen.add(nm); candidates.append(nm)
-                            if len(candidates) >= max_tags:
+                    # A struct also offers its members. The bare name was
+                    # already emitted by _enumerate_indexed_names above and
+                    # it stays - reading the whole UDT at once is still
+                    # legitimate.
+                    #
+                    # 2026-12-07, reported: an ARRAY of UDTs showed Tag[0],
+                    # Tag[1], Tag[2] and nothing under them, so the member
+                    # the operator wanted (Tag[1].Status) could only be
+                    # typed by hand. Each element now offers its members,
+                    # in element order, under the same per-tag bound a
+                    # single UDT has.
+                    if is_struct and len(candidates) < max_tags:
+                        offered = 0
+                        for root in _enumerate_indexed_names(base, dims):
+                            for nm in _expand_struct(root, td):
+                                if nm in seen:
+                                    continue
+                                seen.add(nm); candidates.append(nm)
+                                offered += 1
+                                if offered >= UDT_MAX_MEMBERS or len(candidates) >= max_tags:
+                                    break
+                            if offered >= UDT_MAX_MEMBERS or len(candidates) >= max_tags:
                                 break
                     if len(candidates) >= max_tags:
                         break
@@ -856,6 +879,11 @@ def _discover_ab_tags(payload: TagDiscoveryRequest) -> TagDiscoveryResult:
                     msg += ")"
                     if bad_count:
                         msg += f"; filtered {bad_count} unreadable tag(s)"
+                    if len(candidates) >= max_tags:
+                        # Said out loud: a list that stops at the limit looks
+                        # exactly like a controller with nothing more in it.
+                        msg += (f"; stopped at the limit of {max_tags} - the controller has "
+                                "more, use Manual Tag Entry for a tag that is not listed")
                     if partial:
                         msg += f"; probe-read budget exceeded — last {len(candidates) - i} tag(s) returned unverified"
                     # Declared data type per discovered tag. Indexed/member names

@@ -99,6 +99,8 @@
             border:1px solid #4a3519; color:#f0c58a; margin-bottom:10px; font-size:12.5px; }
   input.text { width:100%; padding:6px; border-radius:7px; border:1px solid var(--line);
                background:#0b0d11; color:var(--text); font-size:12.5px; }
+  .kv select { max-width:100%; padding:2px 4px; border-radius:6px; border:1px solid var(--line);
+               background:#0b0d11; color:var(--text); font-size:12px; }
 </style>
 </head>
 <body>
@@ -130,12 +132,43 @@
           <b>ID</b><span class="mono" id="unit">-</span>
           <b>Role</b><span id="role">-</span>
           <b>Relay</b><span id="relay">-</span>
+          <!-- 2026-12-06: on the plant's own network the session can skip
+               the relay. Auto tries it at connect and falls back by itself. -->
+          <b>Route</b><span><select id="route-setting" title="Auto: when this PC and the plant are on the same network, connect straight to it instead of through the relay. Applies to the next connection.">
+            <option value="auto">Auto - direct when on the same network</option>
+            <option value="relay">Always through the relay</option>
+          </select></span>
           <b>Session</b><span id="expires">-</span>
         </div>
         <div class="row" style="margin-top:8px">
           <button id="btn-plant" class="sm">At the plant</button>
           <button id="btn-engineer" class="sm">Engineer</button>
+          <button id="btn-copy-id" class="sm" title="An engineer can connect with this ID">Copy ID</button>
         </div>
+      </div>
+
+      <!-- 2026-11-04, requested: "ID + fixed plant password". With a
+           password set, an engineer connects with this plant's ID and the
+           password, and after that by ID alone until revoked. -->
+      <div class="card" id="card-access" hidden>
+        <h2>Unattended access</h2>
+        <div class="sub" id="access-state">-</div>
+        <div class="row" style="margin-top:8px">
+          <input id="access-pw" class="text" type="password" autocomplete="new-password"
+                 placeholder="at least 10 characters">
+          <button class="primary sm" id="btn-set-pw">Set</button>
+          <button class="sm danger" id="btn-clear-pw" hidden>Remove</button>
+        </div>
+      </div>
+
+      <div class="card" id="card-trusted" hidden>
+        <h2>Trusted engineers <span class="count" id="trusted-count"></span></h2>
+        <div class="sub">These computers reconnect by ID with nothing to type.</div>
+        <table id="trusted"><thead><tr>
+          <th>Computer</th><th>Unit</th><th>Last connected</th><th></th>
+        </tr></thead><tbody></tbody></table>
+        <div id="trusted-empty" class="empty">Nobody yet - an engineer is
+          added the first time they pair, by code or password.</div>
       </div>
 
       <!-- Plant only: the code IS the plant's. -->
@@ -164,7 +197,10 @@
 
       <div class="card" id="card-join" hidden>
         <h2>Connect to a plant</h2>
-        <input id="join-code" class="text mono" placeholder="TN-XXXXX-XXXXX-XXXXX">
+        <input id="join-code" class="text mono" placeholder="code TN-XXXXX-XXXXX-XXXXX or ID TNU-XXXX-XXXX-XXXX">
+        <input id="join-pw" class="text" type="password" autocomplete="off" hidden
+               style="margin-top:6px"
+               placeholder="plant password - only the first time">
         <div class="row" style="margin-top:8px">
           <button class="primary sm" id="btn-join">Connect</button>
         </div>
@@ -301,6 +337,8 @@ async function run(name, body) {
     const res = await link.run(name, body || {});
     const ch = res && res.result && res.result.choice;
     if (ch) showChoice(ch);
+    const why = res && res.result && res.result.ok === false && res.result.error;
+    if (why) note(why, "error");
   }
   catch (e) { note(String((e && e.message) || e), "error"); }
   finally {
@@ -461,6 +499,69 @@ function drawConns(rows) {
   }
 }
 
+// 2026-11-04: a plant ID is "TNU" + 12 hex digits; a code is 15 letters
+// after "TN". The same tolerance as the core's normalise_unit_id.
+function looksLikeId(text) {
+  let s = String(text || "").toUpperCase().replace(/[^0-9A-Z]/g, "");
+  if (s.startsWith("TNU")) s = s.slice(3);
+  s = s.replace(/O/g, "0").replace(/[IL]/g, "1");
+  return /^[0-9A-F]{12}$/.test(s);
+}
+
+let trustSig = "";
+function drawTrusted(rows) {
+  rows = Array.isArray(rows) ? rows : [];
+  const sig = JSON.stringify(rows);
+  if (sig === trustSig) return;        // do not rebuild under the pointer
+  trustSig = sig;
+  const tb = document.querySelector("#trusted tbody");
+  $("trusted-count").textContent = rows.length ? String(rows.length) : "";
+  $("trusted-empty").hidden = rows.length > 0;
+  $("trusted").hidden = !rows.length;
+  tb.innerHTML = "";
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    const when = r.last_utc || r.added_utc;
+    tr.innerHTML = `<td>${escapeHtml(r.host || "-")}</td>` +
+                   `<td class="mono">${escapeHtml(r.unit)}</td>` +
+                   `<td>${when ? escapeHtml(new Date(when * 1000).toLocaleString()) : "-"}</td>` +
+                   `<td><button class="sm danger">Revoke</button></td>`;
+    tr.querySelector("button").onclick = () => {
+      if (!window.confirm("Revoke " + (r.host || r.unit) + "? It will need the " +
+                          "password or a code to connect again.")) return;
+      trustSig = "";
+      run("revoke_engineer", { unit: r.unit });
+    };
+    tb.appendChild(tr);
+  }
+}
+
+let askedFor = "";
+function renderAccess(s, plant) {
+  $("card-access").hidden = !plant;
+  $("card-trusted").hidden = !plant;
+  if (plant) {
+    $("access-state").textContent = s.password_set
+      ? "On - an engineer can connect with this plant's ID and the password."
+      : "Off - a new engineer needs the connection code. Set a password to allow connecting by ID.";
+    $("btn-set-pw").textContent = s.password_set ? "Change" : "Set";
+    $("btn-clear-pw").hidden = !s.password_set;
+    drawTrusted(s.trusted);
+    return;
+  }
+  // The engineer: a plant that wants its password says so once; fill the
+  // ID in and show the field rather than leaving only an error banner.
+  const need = String(s.need_password || "");
+  if (need && need !== askedFor) {
+    askedFor = need;
+    $("join-code").value = need;
+    $("join-pw").hidden = false;
+    $("join-pw").focus();
+  }
+  if (!need) askedFor = "";
+  $("join-pw").hidden = !(need || looksLikeId($("join-code").value));
+}
+
 function drawLogs() {
   // Newest at the TOP, as asked: the thing that just happened is the
   // thing being waited for, and it should not be below the fold.
@@ -489,9 +590,24 @@ function renderLink(s) {
   const el = $("link"), note = $("link-note");
   if (!ms) { el.textContent = "-"; note.hidden = true; return; }
   const mins = (ms * 20000) / 60000;
-  el.textContent = `${ms.toFixed(0)} ms per exchange`;
+  const took = mins < 1 ? "under a minute" : Math.round(mins) + " minutes";
+  const direct = s.route === "direct";
+  el.textContent = `${ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms per exchange` +
+    (direct ? " - direct" : (s.route === "relay" ? " - through the relay" : ""));
   const same = (s.same_lan || []);
-  if (same.length) {
+  if (direct) {
+    // Moved off the relay at connect; both numbers were measured.
+    const was = Number(s.relay_ms || 0);
+    note.hidden = false;
+    note.innerHTML = `<span class="lg-ok">Direct over the local network</span>` +
+      (was ? ` — the relay measured ${was.toFixed(0)} ms.` : `.`) +
+      ` A download cut into 20,000 exchanges would take about ${took}.`;
+  } else if (s.route_note) {
+    // On the relay, and there is a reason worth reading.
+    note.hidden = false;
+    note.innerHTML = `<span class="lg-warn">Through the relay</span> — ` +
+      escapeHtml(s.route_note) + `.`;
+  } else if (same.length) {
     note.hidden = false;
     note.innerHTML = `<span class="lg-warn">Same network as the plant ` +
       `(${escapeHtml(same.join(", "))})</span> — traffic is going out to ` +
@@ -499,7 +615,7 @@ function renderLink(s) {
   } else {
     note.hidden = false;
     note.textContent = `A download cut into 20,000 exchanges would take ` +
-      `about ${mins < 1 ? "under a minute" : Math.round(mins) + " minutes"}.`;
+      `about ${took}.`;
   }
 }
 
@@ -583,6 +699,8 @@ async function refresh() {
   $("unit").textContent = s.unit_id || "-";
   $("role").textContent = !s.role ? "not chosen" : (plant ? "plant" : "engineer");
   $("relay").textContent = s.relay ? "configured" : "direct";
+  if (document.activeElement !== $("route-setting"))
+    $("route-setting").value = s.route_setting === "relay" ? "relay" : "auto";
   $("expires").textContent = s.expires || "-";
   $("btn-plant").className    = "sm" + (plant ? " on" : "");
   $("btn-engineer").className = "sm" + (s.role && !plant ? " on" : "");
@@ -601,6 +719,7 @@ async function refresh() {
   $("peer-nets").textContent = (s.shared || []).join(", ") || "-";
   $("link-label").hidden = plant; $("link").hidden = plant;
   renderLink(s);
+  renderAccess(s, plant);
 
   renderReach(s.reachable || []);
   renderDevices(s.devices || []);
@@ -623,7 +742,28 @@ $("btn-newcode").onclick  = () => run("new_code");
 $("choice-cancel").onclick = () => hideChoice();
 $("btn-stop").onclick     = () => run("stop_everything");
 $("btn-scan").onclick     = () => run("find_devices");
-$("btn-join").onclick     = () => run("connect_to", { code: $("join-code").value.trim() });
+$("btn-join").onclick     = () => {
+  const text = $("join-code").value.trim();
+  if (looksLikeId(text)) {
+    const pw = $("join-pw").value;
+    $("join-pw").value = "";             // never left sitting in the page
+    run("connect_id", { plant_id: text, password: pw });
+  } else {
+    run("connect_to", { code: text });
+  }
+};
+$("join-code").oninput    = () => { $("join-pw").hidden = !looksLikeId($("join-code").value); };
+$("btn-copy-id").onclick  = () => run("copy_unit_id");
+$("route-setting").onchange = (e) => run("set_route", { value: e.target.value });
+$("btn-set-pw").onclick   = () => {
+  const pw = $("access-pw").value;
+  $("access-pw").value = "";
+  run("set_password", { password: pw });
+};
+$("btn-clear-pw").onclick = () => {
+  if (window.confirm("Remove the password? Trusted engineers keep connecting; " +
+                     "new ones will need the connection code.")) run("clear_password");
+};
 
 refresh();
 setInterval(refresh, 2000);

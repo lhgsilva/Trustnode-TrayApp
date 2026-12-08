@@ -160,11 +160,14 @@ loop = SRC[SRC.index("                for td in tag_defs:"):
 check("the bare UDT name is still a candidate",
       "_enumerate_indexed_names(base, dims)" in loop,
       "reading the whole structure at once stays legitimate")
-check("  members are added only for a SCALAR struct",
-      "if is_struct and not dims and len(candidates) < max_tags:" in loop,
+# 2026-12-07: this used to pin "members only for a SCALAR struct". An array
+# of UDTs now offers each element's members too (test_ab_tag_expansion.py
+# drives that); what must still hold is that it is bounded per tag.
+check("  members are bounded per tag, array of UDTs included",
+      "offered >= UDT_MAX_MEMBERS" in loop,
       "an array of UDTs would multiply out of hand")
 check("  and the max_tags cap still applies",
-      loop.count("if len(candidates) >= max_tags:") >= 3)
+      loop.count("len(candidates) >= max_tags") >= 3)
 
 print()
 print("RESULT: {0}".format("PASS" if not FAILS else "FAIL - " + ", ".join(FAILS)))

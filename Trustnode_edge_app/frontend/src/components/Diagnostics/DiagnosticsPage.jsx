@@ -89,8 +89,13 @@ export default function DiagnosticsPage({ canRefresh = true }) {
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
   const alive = useRef(true);
+  const inFlight = useRef(false);
 
   const load = useCallback(async () => {
+    // One request at a time. A snapshot slower than the 4 s tick used to get
+    // another one stacked behind it on every tick, each waiting 20 s.
+    if (inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     try {
       const res = await getSystemDiagnostics();
@@ -100,6 +105,7 @@ export default function DiagnosticsPage({ canRefresh = true }) {
     } catch (err) {
       if (alive.current) setError(String(err?.message || err));
     } finally {
+      inFlight.current = false;
       if (alive.current) setBusy(false);
     }
   }, []);
@@ -173,6 +179,28 @@ export default function DiagnosticsPage({ canRefresh = true }) {
       </div>
 
       {error ? <div className="info-note warn">{error}</div> : null}
+      {/* The parts that read the databases answer in their own time; the rest
+          of the page does not wait for them. Say which one is still being
+          read, so an empty figure is not taken for a real zero. */}
+      {storage.pending_s != null || pipeline.transfer_pending_s != null ? (
+        <div className="info-note">
+          {[
+            storage.pending_s != null
+              ? `The data store figures are still being read (${Math.round(storage.pending_s)} s so far)`
+              : "",
+            pipeline.transfer_pending_s != null
+              ? `The forwarding queue is still being counted (${Math.round(pipeline.transfer_pending_s)} s so far)`
+              : "",
+          ].filter(Boolean).join(". ")}
+          . {storage.app_store_bytes || transfer.outbox_depth != null
+            ? "The values shown for them are from the previous reading."
+            : "They appear here as soon as the database answers."}{" "}
+          Everything else on this page is current.
+        </div>
+      ) : null}
+      {storage.error ? (
+        <div className="info-note warn">Data store figures unavailable: {storage.error}</div>
+      ) : null}
       {machine.available === false ? (
         <div className="info-note warn">
           Machine metrics are unavailable in this build ({machine.reason || "psutil missing"}).

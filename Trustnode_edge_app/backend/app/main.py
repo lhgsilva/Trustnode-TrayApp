@@ -49,6 +49,14 @@ for _name in ("trustnode.mirror", "uvicorn.access"):
         logging.getLogger(_name).setLevel(logging.WARNING)
     except Exception:
         pass
+# 2026-12-07: pycomm3 logs a traceback for EVERY tag it cannot resolve, on
+# every read ("Failed to parse tag request" / "Skipping making request"). On
+# a customer edge whose controller answered with an empty tag table that was
+# 236 tracebacks a second, on two routes, into backend.log. Each of those
+# errors already reaches us as the Tag's error text (stored as a BAD reading)
+# or as the exception the worker reports, so the driver's own log adds only
+# volume. Its loggers set no level of their own, so the parent's applies.
+logging.getLogger("pycomm3").setLevel(logging.CRITICAL)
 
 
 def _bootstrap_env_from_dotenv() -> None:

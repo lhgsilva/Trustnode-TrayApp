@@ -495,6 +495,32 @@ SOURCE_CHECKS = [
     ("chart trigger window, and it is reachable", "test_chart_trigger_window.mjs"),
     # 2026-10-30: a drop must move the widget, not rewrite the board.
     ("dashboard layout survives a drop", "test_dashboard_layout.mjs"),
+    # 2026-12-07, one report from a customer edge, five surfaces. Each of
+    # these fails on the code as it was:
+    #   - the Database Overview showed a size that was not the file's;
+    #   - a retention policy "did not save" (refusals shown behind the editor,
+    #     a full-detail-only policy pruned nothing) and no installation had a
+    #     policy unless someone made one;
+    #   - the Diagnostics page waited for the stores before showing the CPU;
+    #   - a report template could not be duplicated;
+    #   - an array of UDTs, and an array inside a UDT, offered no members.
+    ("database overview shows the real file sizes", "test_db_overview_real_size.py"),
+    ("a retention policy saves, applies and has a default", "test_retention_policy_page.py"),
+    ("diagnostics answers while the stores are slow", "test_diagnostics_never_waits.py"),
+    ("a report template duplicates in full", "test_report_template_duplicate.mjs"),
+    ("AB discovery offers UDT and array members", "test_ab_tag_expansion.py"),
+    # 2026-12-07, the same customer edge, that evening. A controller answered
+    # the worker with an EMPTY tag table and the app turned that into 236
+    # pycomm3 tracebacks a second and a reconnect (full symbol upload) a
+    # second; the Database Overview and Backup & Retention pages walked a
+    # 95M-row historian on every poll, with no single-flight.
+    ("an AB fault is said by name, once, and the worker backs off", "test_ab_fault_path.py"),
+    ("the store inspector never walks a big table", "test_inspector_never_counts_big_tables.py"),
+    # 2026-12-07, caught by this gate's own 10-minute stage: the telemetry
+    # prune scanned the 2.4 GB telemetry file per chunk inside a write
+    # transaction and the collection cycle waited 10 s behind it - four
+    # holes of 5-11 s in collection while retention ran.
+    ("the telemetry prune never blocks the collector", "test_telemetry_prune_never_blocks_collector.py"),
     # 2026-10-20 storage work: the archive that let 7.8 GB of legacy files
     # go without losing the 10.6M readings only they still held; the four
     # retention dials that were declared and read by nothing; and the

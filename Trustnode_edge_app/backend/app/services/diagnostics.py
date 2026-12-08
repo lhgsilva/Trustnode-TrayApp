@@ -41,6 +41,27 @@ _LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 _CACHE_TTL_S = 2.0
 
+# 2026-12-07, reported from a customer edge: "the diagnostics page is not
+# loading at all, just saying measuring".
+#
+# A snapshot was all or nothing. The machine and process figures cost nothing
+# and touch no database, but they were returned only after the parts that DO
+# read the stores (retention status, the forwarding queue). On a large or busy
+# store those took longer than the page's 20 s, so the page never received
+# even the CPU figure - and with no single-flight, each 4 s poll started
+# another full snapshot behind the one still running.
+#
+# Now: one snapshot at a time; the store-reading parts each run on their own
+# thread, never two of the same part, and the snapshot waits for them only
+# briefly - past that it serves the part's last answer and says how long the
+# new one has been running. A part that is slow is named in the log, and is
+# not started again until ten times its own duration has passed, so the page
+# can never turn a slow read into a continuous one.
+_SNAP_LOCK = threading.Lock()
+_PARTS: dict[str, dict[str, Any]] = {}
+_PART_WAIT_S = 1.5
+_PART_SLOW_S = 2.0
+
 # Per-process CPU is a delta between two calls, so the Process objects have to
 # survive between requests - a fresh psutil.Process() always reports 0.0%.
 _PROCS: dict[int, Any] = {}
@@ -331,6 +352,54 @@ def _trustnode_processes() -> dict[str, Any]:
     }
 
 
+def _part_start(name: str, fn) -> None:
+    """Start reading one store-backed part, unless it is running or fresh."""
+    with _LOCK:
+        st = _PARTS.setdefault(
+            name, {"data": None, "at": 0.0, "since": 0.0, "took_s": 0.0, "done": None})
+        now = time.monotonic()
+        if st["since"]:
+            return                    # still running: never a second one
+        if st["data"] is not None and (now - float(st["at"])) < 10.0 * float(st["took_s"]):
+            return                    # slow last time: not again this soon
+        st["since"] = now
+        done = st["done"] = threading.Event()
+
+    def _run() -> None:
+        t0 = time.monotonic()
+        try:
+            data = fn()
+        except Exception as exc:
+            data = {"error": str(exc)[:200]}
+        took = time.monotonic() - t0
+        with _LOCK:
+            st.update(data=data, at=time.monotonic(), since=0.0, took_s=took)
+        if took >= _PART_SLOW_S:
+            print("[trustnode][diagnostics] slow: %s took %.1f s" % (name, took), flush=True)
+        done.set()
+
+    try:
+        threading.Thread(target=_run, name="tn-diag-" + name, daemon=True).start()
+    except Exception:
+        with _LOCK:
+            st["since"] = 0.0
+        done.set()
+
+
+def _part_take(name: str, deadline: float) -> dict[str, Any]:
+    """The part's answer if it lands before `deadline`, else its last one,
+    marked with how long the new read has been running."""
+    st = _PARTS.get(name) or {}
+    done = st.get("done")
+    if done is not None:
+        done.wait(max(0.0, deadline - time.monotonic()))
+    with _LOCK:
+        out = dict(st.get("data") or {})
+        if st.get("since"):
+            out["pending_s"] = round(time.monotonic() - float(st["since"]), 1)
+        return out
+
+
 def _file_bytes(path: str) -> int:
     try:
         return int(os.path.getsize(path))
@@ -383,7 +452,7 @@ def _pipeline() -> dict[str, Any]:
     historian: the durable truth for "is it storing" is
     `historian_write_count`, which is stamped on the commit path itself.
     """
-    out: dict[str, Any] = {"gateways": [], "meters": [], "transfer": {}}
+    out: dict[str, Any] = {"gateways": [], "meters": []}
 
     try:
         from app.state import plc_manager
@@ -435,9 +504,18 @@ def _pipeline() -> dict[str, Any]:
     except Exception as exc:
         out["meters_error"] = str(exc)[:200]
 
-    # Store-and-forward depth: how much is waiting to reach the cloud. This
-    # opens the telemetry DB, which is small - but it is still I/O, so a
-    # failure here must not cost the rest of the snapshot.
+    return out
+
+
+def _transfer() -> dict[str, Any]:
+    """Store-and-forward depth: how much is waiting to reach the cloud.
+
+    This opens the telemetry DB and counts its outbox. That file was assumed
+    small; a customer's was 13.5 GB (2026-12-06), which is why this is its
+    own part - neither a failure nor a slow answer here may cost the rest of
+    the snapshot.
+    """
+    out: dict[str, Any] = {}
     try:
         from app.state import telemetry_service
         diag = telemetry_service.diagnostics() or {}
@@ -465,19 +543,46 @@ def snapshot(force: bool = False) -> dict[str, Any]:
         if not force and _CACHE["data"] is not None and (now - float(_CACHE["at"])) < _CACHE_TTL_S:
             return _CACHE["data"]
 
-    data = {
-        "ok": True,
-        "ts_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
-        "machine": _machine(),
-        "trustnode": _trustnode_processes(),
-        "storage": _storage(),
-        "pipeline": _pipeline(),
-    }
+    # One snapshot at a time: the CPU and network figures are deltas against
+    # the previous call, so two overlapping ones measure each other.
+    with _SNAP_LOCK:
+        with _LOCK:
+            if (not force and _CACHE["data"] is not None
+                    and (time.monotonic() - float(_CACHE["at"])) < _CACHE_TTL_S):
+                return _CACHE["data"]
 
-    with _LOCK:
-        _CACHE["at"] = time.monotonic()
-        _CACHE["data"] = data
-    return data
+        _part_start("storage", _storage)
+        _part_start("pipeline", _pipeline)
+        _part_start("transfer", _transfer)
+        deadline = time.monotonic() + _PART_WAIT_S
+
+        machine = _machine()
+        ours = _trustnode_processes()
+
+        pipeline = _part_take("pipeline", deadline)
+        pipeline.setdefault("gateways", [])
+        pipeline.setdefault("meters", [])
+        transfer = _part_take("transfer", deadline)
+        if "pending_s" in transfer:
+            pipeline["transfer_pending_s"] = transfer.pop("pending_s")
+        if "error" in transfer:
+            pipeline["transfer_error"] = transfer.pop("error")
+        pipeline.update(transfer)
+        pipeline.setdefault("transfer", {})
+
+        data = {
+            "ok": True,
+            "ts_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "machine": machine,
+            "trustnode": ours,
+            "storage": _part_take("storage", deadline),
+            "pipeline": pipeline,
+        }
+
+        with _LOCK:
+            _CACHE["at"] = time.monotonic()
+            _CACHE["data"] = data
+        return data
 
 
 def _warm_up() -> None:
