@@ -27,7 +27,12 @@ sys.path.insert(0, "/opt/trustnode-edge/app/Trustnode_edge_app/backend")
 from app.services.control_plane_store import ControlPlaneStore
 
 USERNAME = "master"
-PASSWORD = "Apolo020@"
+# 2026-12-09: never a literal in the repo again. The value comes from the
+# environment of the shell that runs this (the developer's prompt); see
+# scripts/portal_master_recover.py for the supported recovery path.
+PASSWORD = os.environ.get("TRUSTNODE_MASTER_PASSWORD", "")
+if not PASSWORD:
+    raise SystemExit("set TRUSTNODE_MASTER_PASSWORD in the environment first")
 TENANT   = "default"          # required for _is_global_admin
 ROLE     = "admin"
 

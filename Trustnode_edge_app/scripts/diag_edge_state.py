@@ -85,7 +85,7 @@ def main() -> int:
 
     section("AUTH")
     token = ""
-    for pw in ("admin", "Apolo020@", os.environ.get("TRUSTNODE_EDGE_ADMIN_PASSWORD", "")):
+    for pw in ("admin", os.environ.get("TRUSTNODE_EDGE_ADMIN_PASSWORD", ""), os.environ.get("TRUSTNODE_MASTER_PASSWORD", "")):
         if not pw: continue
         try:
             r = requests.post(f"{EDGE}/api/auth/login",

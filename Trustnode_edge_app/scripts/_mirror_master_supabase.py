@@ -45,7 +45,10 @@ url, key = cfg
 
 USERNAME = "master"
 EMAIL    = "master@trustnode.local"
-PASSWORD = "Apolo020@"
+# 2026-12-09: never a literal in the repo again; the developer's shell sets it.
+PASSWORD = os.environ.get("TRUSTNODE_MASTER_PASSWORD", "")
+if not PASSWORD:
+    raise SystemExit("set TRUSTNODE_MASTER_PASSWORD in the environment first")
 TENANT   = "default"
 ROLE     = "admin"
 

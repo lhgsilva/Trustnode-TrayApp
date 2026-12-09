@@ -21,8 +21,13 @@ import paramiko
 env = load_env(Path('.env'))
 url = env.get('TRUSTNODE_SUPABASE_URL', '')
 key = env.get('TRUSTNODE_SUPABASE_SERVICE_KEY', '')
-if not (url and key):
-    print('ERROR: TRUSTNODE_SUPABASE_URL / TRUSTNODE_SUPABASE_SERVICE_KEY missing from .env', file=sys.stderr)
+# 2026-12-09: the ANON key is what /auth/v1 password grants and recovery
+# codes use (the service key bypasses Auth). Without it the portal could
+# not verify the master against Supabase Auth and "Forgot password?" sent
+# nothing - the owner was locked out. It is public (the Lite page ships it).
+anon = env.get('TRUSTNODE_SUPABASE_ANON_KEY', '')
+if not (url and key and anon):
+    print('ERROR: TRUSTNODE_SUPABASE_URL / TRUSTNODE_SUPABASE_SERVICE_KEY / TRUSTNODE_SUPABASE_ANON_KEY missing from .env', file=sys.stderr)
     sys.exit(2)
 
 c = paramiko.SSHClient(); c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -42,6 +47,7 @@ Environment=TRUSTNODE_DATA_SYNC_BATCH_SIZE=1000
 Environment=TRUSTNODE_CLOUD_LIVE_SSE_MS=250
 Environment=TRUSTNODE_SUPABASE_URL={url}
 Environment=TRUSTNODE_SUPABASE_SERVICE_KEY={key}
+Environment=TRUSTNODE_SUPABASE_ANON_KEY={anon}
 Environment=TRUSTNODE_SUPABASE_USER_DOMAIN={env.get('TRUSTNODE_SUPABASE_USER_DOMAIN','trustnode.local')}
 Environment=TRUSTNODE_CLOUD_DB_HOST={env.get('TRUSTNODE_CLOUD_DB_HOST','')}
 Environment=TRUSTNODE_CLOUD_DB_PORT={env.get('TRUSTNODE_CLOUD_DB_PORT','5432')}

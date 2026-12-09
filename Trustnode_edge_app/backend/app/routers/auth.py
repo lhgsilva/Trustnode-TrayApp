@@ -18,7 +18,7 @@ _LOGIN_MAX = 10
 _LOGIN_WINDOW = 60  # seconds
 
 
-def _verify_against_supabase_auth(username: str, password: str) -> bool:
+def _verify_against_supabase_auth(username: str, password: str, email: str = "") -> bool:
     """Best-effort check: does Supabase Auth accept this username/password?
 
     Edge users created by the portal/master flow land in Supabase Auth as
@@ -38,7 +38,11 @@ def _verify_against_supabase_auth(username: str, password: str) -> bool:
     sb_anon = (os.environ.get("TRUSTNODE_SUPABASE_ANON_KEY") or "").strip()
     if not sb_url or not sb_anon:
         return False
-    email = f"{username}@trustnode.local"
+    # 2026-12-09: an account that carries a REAL address (the developer
+    # master, so "Forgot password?" can reach somebody) is that address in
+    # Supabase Auth too. The placeholder is only for accounts without one.
+    from app.services import recovery_codes as _rc
+    email = str(email or "").strip() if _rc.is_deliverable(email) else f"{username}@trustnode.local"
     try:
         r = requests.post(
             f"{sb_url}/auth/v1/token?grant_type=password",
@@ -433,7 +437,7 @@ def login(payload: LoginRequest, request: Request, response: Response) -> Dict[s
                  and _cp_row_usable_here(u)),
                 None,
             )
-            if cp_local and _verify_against_supabase_auth(username, password):
+            if cp_local and _verify_against_supabase_auth(username, password, str(cp_local.get("email") or "")):
                 hit = {
                     "username": cp_local.get("username"),
                     "role": cp_local.get("role"),
@@ -914,8 +918,33 @@ def _lookup_user_email(identifier: str) -> tuple[Optional[Dict[str, Any]], str]:
     except Exception:
         u = None
     if not u:
+        # 2026-12-09: the portal's developer master exists only as a
+        # control-plane row (the local user store never saw it), so it could
+        # not be recovered at all. A control-plane account with a real
+        # address is recoverable like any other.
+        u = _cp_user_by_identifier(identifier)
+    if not u:
         return None, ""
     return u, _recovery_address(u)
+
+
+def _cp_user_by_identifier(identifier: str) -> Optional[Dict[str, Any]]:
+    """A control-plane user by username or e-mail, over every tenant."""
+    ident = str(identifier or "").strip()
+    if not ident:
+        return None
+    try:
+        rows = list(control_plane_store.list_users(tenant_id=None) or [])
+    except Exception:
+        return None
+    low = ident.lower()
+    for r in rows:
+        if str(r.get("username") or "").strip() == ident:
+            return dict(r)
+    for r in rows:
+        if str(r.get("email") or "").strip().lower() == low:
+            return dict(r)
+    return None
 
 
 def _recovery_address(u: Dict[str, Any]) -> str:
@@ -1110,7 +1139,23 @@ def reset_password_with_code(payload: _CodeResetPayload,
         new_hash = app_store._hash_password_if_needed(new_password)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Password hashing failed: {exc}") from exc
-    if not auth_store.set_user_password(username, new_hash):
+    # 2026-12-09: the code came from Supabase Auth, and for an account whose
+    # password lives there (the portal master, every portal-made user) the
+    # token it returned is what sets the new one. Writing the local store
+    # alone changed nothing for them. Local first, then Supabase; the reset
+    # succeeds when either store that holds this account took it.
+    local_ok = False
+    try:
+        local_ok = bool(auth_store.set_user_password(username, new_hash))
+    except Exception:
+        local_ok = False
+    cloud_ok = False
+    if _tok:
+        cloud_ok, _cloud_why = recovery_codes.set_password_with_token(_tok, new_password)
+        if not cloud_ok:
+            logger.warning("reset-password/code: Supabase did not take the new password for %s: %s",
+                           username, _cloud_why)
+    if not local_ok and not cloud_ok:
         raise HTTPException(status_code=400, detail="Could not set the password")
     try:
         auth_store.clear_failed_attempts(username)

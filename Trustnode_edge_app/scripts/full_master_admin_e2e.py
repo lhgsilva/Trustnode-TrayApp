@@ -18,7 +18,7 @@ abort the rest):
          mirrors to Supabase auth.users + lite_profiles
 
   LITE (Supabase auth + lite_profiles RLS)
-    L01  master@trustnode.local logs in with `Apolo020@` and the JWT
+    L01  master@trustnode.local logs in with TRUSTNODE_MASTER_PASSWORD and the JWT
          user_metadata says tenant=default / role=admin
     L02  master can SELECT from public.lite_profiles (RLS allows admin)
          to enumerate tenants/customers
@@ -89,7 +89,7 @@ SUPABASE_SVC  = ENV.get("TRUSTNODE_SUPABASE_SERVICE_KEY", "")
 
 MASTER_USER = "master"
 MASTER_EMAIL = "master@trustnode.local"
-MASTER_PASS = "Apolo020@"
+MASTER_PASS = os.environ.get("TRUSTNODE_MASTER_PASSWORD", "")  # 2026-12-09: never a literal in the repo
 
 # ---- result tracking --------------------------------------------------
 class Probe:
@@ -492,7 +492,7 @@ def run_edge_probes(disposables: dict[str, list[str]]) -> dict[str, Any]:
     # override TRUSTNODE_EDGE_ADMIN_PASSWORD in env.
     pw_candidates = [os.environ.get("TRUSTNODE_EDGE_ADMIN_PASSWORD", ""),
                      ENV.get("TRUSTNODE_EDGE_ADMIN_PASSWORD", ""),
-                     "admin", "trustnode", "Apolo020@", "Apolo020@25t"]
+                     "admin", "trustnode", os.environ.get("TRUSTNODE_MASTER_PASSWORD", "")]
     pw_candidates = [p for p in pw_candidates if p]
     token = ""
     for pw in pw_candidates:

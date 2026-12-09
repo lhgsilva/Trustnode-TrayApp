@@ -922,3 +922,42 @@ a batch figure from another one.
 Gate on the running 07:05 UTC build: 150 source checks, delivery 195.8%,
 cadence p50 0.500 s / max 0.8 s, holes 0, freshness p95 0.51 s, 0 of 293
 stale, boot health 200 at 3.6 s, log census none.
+
+## 16. The developer master must always get back in — 2026-12-09
+
+The owner was locked out of the portal (401, then a 423 lockout until
+16:15 UTC after retries). Four things made the master unrecoverable, all in
+code that read correctly:
+
+- The master's only address was the placeholder `master@trustnode.local`,
+  which the recovery-code flow refuses BY DESIGN (nobody reads mail there),
+  so "Forgot password?" could never reach the owner.
+- The login sent `<username>@trustnode.local` to Supabase whatever e-mail
+  the account carried - typing the e-mail as the username doubled the
+  domain and failed before the password was looked at.
+- A code reset wrote the LOCAL user store only; the master is a
+  control-plane row, so the recovery lookup never found it and a reset
+  would have changed nothing in Supabase Auth, where its password lives.
+- The password sat in clear text in four scripts in the repo since
+  2026-05-18.
+
+Now: an account with a real address is that address in Supabase Auth
+(`_verify_against_supabase_auth(..., email)`); `_lookup_user_email` falls
+back to the control plane across tenants; `/reset-password/code` pushes the
+new password to Supabase with the verify token and succeeds when either
+store that holds the account took it; no script carries a literal password
+(`TRUSTNODE_MASTER_PASSWORD` from the developer's shell). The supported
+recovery is `scripts/portal_master_recover.py`, run ON the portal server
+with the service's environment: it makes the whole chain true (cp_tenants
+default -> cp_users master/admin with the real e-mail -> Supabase Auth user
+renamed to it, confirmed, unbanned, new password -> lite_profiles ->
+lockout cleared) and asks for the e-mail and password at the prompt. A
+customer's Lite user stays in its own tenant and sees only its edges;
+nothing here touches that. `test_master_recovery_flow.py` guards all of it.
+
+Where things are: portal https://trustnode.lsapps.app/portal (username
+`master`, tenant `default`), cloud Lite https://trustnode.lsapps.app/lite/
+(signs in by e-mail straight against Supabase, no lockout), Supabase
+project `tsfreqjcrgbxdwvmxeuk`. The portal deploys on push to `main`.
+Gate on the running build (2026-12-09): 151 source checks, delivery 196.8%,
+cadence max 0.7 s, holes 0, freshness p95 0.49 s, CPU p50 6%, log census none.
