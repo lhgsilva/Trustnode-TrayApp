@@ -54,6 +54,26 @@ def _with_tier_fields(bundle: "dict[str, Any]", lic_row: "dict[str, Any]") -> "d
     return bundle
 
 
+def _json_value(raw, default):
+    """A JSON column's value whether the driver returned text (SQLite, a
+    Postgres text column) or an already-parsed list/dict (a Postgres jsonb
+    column). 2026-12-09: one jsonb row broke the whole user list."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (list, dict)):
+        return raw
+    try:
+        val = json.loads(raw)
+    except Exception:
+        return default
+    if isinstance(val, str):            # double-encoded: a JSON string holding JSON
+        try:
+            val = json.loads(val)
+        except Exception:
+            return default
+    return val if isinstance(val, type(default)) else default
+
+
 class ControlPlaneStore:
     MODULE_CATALOG: list[dict[str, Any]] = [
         # --- Existing modules (kept defaults) -----------------------------
@@ -1577,8 +1597,12 @@ class ControlPlaneStore:
             d = dict(r)
             if "customer_id" not in d:
                 d["customer_id"] = ""
-            d["modules"] = json.loads(d.get("modules_json") or "[]")
-            d["permissions"] = json.loads(d.get("permissions_json") or "{}")
+            # 2026-12-09, measured on the portal: a jsonb column comes back
+            # from Postgres already parsed (a list / a dict); one such row
+            # made json.loads raise and the WHOLE user list fail - every
+            # login 401. Accept both shapes.
+            d["modules"] = _json_value(d.get("modules_json"), [])
+            d["permissions"] = _json_value(d.get("permissions_json"), {})
             d.pop("modules_json", None)
             d.pop("permissions_json", None)
             d["must_change_password"] = bool(d.get("must_change_password") or 0)
@@ -2096,8 +2120,8 @@ class ControlPlaneStore:
                 row = conn.execute("SELECT id, tenant_id, username, role, status, email, mfa_enabled, modules_json, permissions_json, created_utc, updated_utc, last_login_utc FROM cp_users WHERE tenant_id=? AND username=?", (tid, uname)).fetchone()
         out = dict(row) if row else {}
         if out:
-            out["modules"] = json.loads(out.get("modules_json") or "[]")
-            out["permissions"] = json.loads(out.get("permissions_json") or "{}")
+            out["modules"] = _json_value(out.get("modules_json"), [])
+            out["permissions"] = _json_value(out.get("permissions_json"), {})
             out.pop("modules_json", None)
             out.pop("permissions_json", None)
         return out

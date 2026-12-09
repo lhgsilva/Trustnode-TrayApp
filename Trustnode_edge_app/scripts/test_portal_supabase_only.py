@@ -175,6 +175,15 @@ def main() -> int:
           'email=(payload.recovery_email or payload.email)' in cp_src
           and 'row.get("recovery_email") or row.get("email")' in cp_src)
 
+    # 2026-12-09, measured on the live portal: a jsonb column comes back from
+    # Postgres already parsed, and one such row made the WHOLE user list
+    # raise - every login 401 until the row was mended by hand.
+    from app.services.control_plane_store import _json_value
+    check("a JSON column is read whether the driver returns text, a parsed value or a double-encoded string",
+          _json_value('["a"]', []) == ["a"] and _json_value(["a"], []) == ["a"]
+          and _json_value('"[\\"a\\"]"', []) == ["a"] and _json_value({"x": 1}, {}) == {"x": 1}
+          and _json_value(None, {}) == {} and _json_value("not json", []) == [])
+
     # ------------------------------------------------ 2b: the emailed code as a login
     print("\nthe one-time code sent to the e-mail, as a way to sign in")
     real_vc = recovery_codes.verify_code

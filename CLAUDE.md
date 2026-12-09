@@ -1036,3 +1036,21 @@ refused the developer admin with 403 minutes after the Supabase-only
 login shipped - measured live, fixed in 9b01232.
 Gate on the running build (2026-12-09, round 3): 152 source checks, delivery
 196.3%, cadence max 0.7 s, holes 0, freshness p95 0.52 s.
+
+### Same night, two traps measured on the live portal
+
+- **A jsonb column comes back parsed.** `cp_users.modules_json` and
+  `permissions_json` are `jsonb` in the cloud; psycopg returns a list / a
+  dict, and `json.loads` on it raised `TypeError` - for ONE such row the
+  WHOLE user list failed and every portal login answered 401. Older rows
+  held double-encoded strings, which is why it never showed. The store
+  reads JSON columns through `_json_value` (text, parsed, or
+  double-encoded). Never `json.loads` a column the cloud store may return.
+- **A one-off script must use the store the portal uses.**
+  `portal_master_recover.py` built `ControlPlaneStore()` and wrote a local
+  SQLite file the cloud-mode portal never reads; the login stayed 401
+  until it used `app.state.control_plane_store`. The deploy ships
+  `scripts/` with the app, but a script edited after the push has to be
+  copied over by hand.
+Gate on the running build (2026-12-09, round 4): 152 source checks, delivery
+196.2%, cadence max 0.7 s, holes 0, freshness p95 0.51 s.

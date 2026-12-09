@@ -83,9 +83,12 @@ def main() -> int:
         print("passwords differ or too short")
         return 2
 
-    from app.services.control_plane_store import ControlPlaneStore
+    # The store the PORTAL reads - cloud when the control-plane target says
+    # so. 2026-12-09, measured: ControlPlaneStore() here wrote a local SQLite
+    # file the portal never looks at, and the login stayed 401.
+    from app.state import control_plane_store as store
     from app.services.auth_store import AuthStore
-    store = ControlPlaneStore()
+    print("control plane:", type(store).__name__)
 
     # 1. the developer tenant
     store.upsert_tenant(tenant_id=TENANT, name="TrustNode developers", status="active")
@@ -123,6 +126,17 @@ def main() -> int:
         from app.services import lite_user_mirror as lum
         ok = lum._upsert_lite_profile(user_id=user_id, tenant_id=TENANT, username=login_name,
                                       email=email, role=ROLE)
+        if not ok:
+            # The portal host has no customer data database target, so the
+            # engine path has nothing to open. The same row over PostgREST
+            # with the service key (bypasses RLS) does the job.
+            r2 = requests.post(f"{url}/rest/v1/lite_profiles?on_conflict=user_id",
+                               headers={**_admin_headers(key), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                               json={"user_id": user_id, "tenant_id": TENANT, "username": login_name,
+                                     "email": email, "role": ROLE}, timeout=15)
+            ok = r2.status_code in (200, 201, 204)
+            if not ok:
+                print("   rest:", r2.status_code, (r2.text or "")[:200])
         print("lite_profiles:", "ok" if ok else "FAILED")
     except Exception as exc:  # noqa: BLE001
         print("lite_profiles: FAILED", exc)
