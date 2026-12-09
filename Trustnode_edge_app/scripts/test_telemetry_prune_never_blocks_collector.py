@@ -82,6 +82,11 @@ def main() -> int:
         return c
 
     re_mod.sqlite3.connect = traced
+    # 2026-12-09, from a 6 h soak: the app store's adaptive batch had grown to
+    # 20,000 and the telemetry prune reused it - one chunk held the 2.4 GB
+    # file 2.2 s, past the collector's 1 s write timeout. Grow it here and
+    # make sure the telemetry file never sees it.
+    eng._batch_size = 50000                                                           # noqa: SLF001
     try:
         pruned = eng._prune_other_data({"other_data": {"telemetry_cycles_keep": "7d"}})   # noqa: SLF001
     finally:
@@ -105,6 +110,11 @@ def main() -> int:
           plans and not scanning, (scanning or plans)[:1])
     check("  including the probe that finds nothing left",
           all("USING INDEX" in p or "USING COVERING INDEX" in p for p in plans), plans[-1:])
+    import re as _re
+    limits = [int(m) for s in deletes for m in _re.findall(r"LIMIT\s+(\d+)", s)]
+    check("  a telemetry chunk is at most %d rows whatever the app store's batch grew to"
+          % re_mod.TELEMETRY_PRUNE_CHUNK_ROWS,
+          limits and max(limits) <= re_mod.TELEMETRY_PRUNE_CHUNK_ROWS, "LIMITs seen: %s" % sorted(set(limits)))
 
     print("\nwhile another writer holds the telemetry file")
     holder = sqlite3.connect(tdb, timeout=30)

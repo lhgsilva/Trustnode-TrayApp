@@ -901,3 +901,24 @@ Results (gate on the running 22:17 UTC build, 150 source checks, 10 min):
 delivery 195.3%, cadence p50 0.501 s / max 0.8 s, holes 0, freshness p95
 0.51 s, 0 of 292 stale, boot health 200 at 4.5 s, CPU p50 0% / max 3% (the
 earlier run's 59% was the gate's own report and surface load, not the app).
+
+### 2026-12-09, from the 6 h soak: the telemetry prune's chunk
+
+Soak 23:13-05:13 UTC on the 22:17 build: delivery 199.6%, cadence p50
+0.501 s, holes 0, freshness p95 0.51 s, 0 of 10,738 stale, 44/44 surfaces,
+the controller never reconnected. One finding: at 00:20 the daily prune of
+the telemetry file (107,771 rows) took 31.75 s and the collector's
+telemetry write gave up 13 times ("database is locked", charts unaffected -
+the 1 s cut-off from §14 did its job). Cause, measured on a copy of the
+2.36 GB file: the prune reused the app store's ADAPTIVE batch (grown to
+20,000 there); one 5,000-row chunk holds that file's write lock 2.2 s,
+1,000 rows 150-175 ms. The telemetry prune now has its own fixed chunk
+(`TELEMETRY_PRUNE_CHUNK_ROWS`, 1,000); the pause after a chunk is still at
+least the hold. The 0.014 s per 5,000 rows quoted in §14 was a smaller
+file. `test_telemetry_prune_never_blocks_collector.py` grows the batch to
+50,000 and asserts the telemetry file never sees it. A chunk cost scales
+with the FILE, not the rows: measure on the real file size before trusting
+a batch figure from another one.
+Gate on the running 07:05 UTC build: 150 source checks, delivery 195.8%,
+cadence p50 0.500 s / max 0.8 s, holes 0, freshness p95 0.51 s, 0 of 293
+stale, boot health 200 at 3.6 s, log census none.

@@ -101,6 +101,13 @@ ROLLUP_CHUNK_S = _env_int("TRUSTNODE_RETENTION_ROLLUP_CHUNK_S", 300, 60, 86400)
 DELETE_BATCH_MIN = _env_int("TRUSTNODE_RETENTION_DELETE_MIN", 1000, 100, 100000)
 DELETE_BATCH_START = _env_int("TRUSTNODE_RETENTION_DELETE_START", 5000, 100, 200000)
 DELETE_BATCH_MAX = _env_int("TRUSTNODE_RETENTION_DELETE_MAX", 50000, 1000, 500000)
+# 2026-12-09, from a 6 h soak: the telemetry prune reused the adaptive batch
+# size tuned on the app store (grown to 20,000 there) against the 2.4 GB
+# telemetry file, where one 5,000-row chunk holds the write lock 2.2 s -
+# longer than the collector's 1 s write timeout; 13 cycle writes gave up in
+# 30 s. Measured on a copy: 1,000 rows hold it 150-175 ms. That file gets
+# its own fixed chunk.
+TELEMETRY_PRUNE_CHUNK_ROWS = _env_int("TRUSTNODE_TELEMETRY_PRUNE_CHUNK_ROWS", 1000, 100, 5000)
 BATCH_FAST_MS = _env_int("TRUSTNODE_RETENTION_BATCH_FAST_MS", 60, 5, 5000)
 BATCH_SLOW_MS = _env_int("TRUSTNODE_RETENTION_BATCH_SLOW_MS", 150, 10, 10000)
 # Late-arriving data grace: a bucket is only closed this long after it ends.
@@ -2517,7 +2524,8 @@ class RetentionEngine:
         return total
 
     def _delete_in(self, db_path: str, sql: str, params: Sequence[Any],
-                   deadline: float, pace: float, cutoff_last: Optional[str] = None) -> int:
+                   deadline: float, pace: float, cutoff_last: Optional[str] = None,
+                   batch: Optional[int] = None) -> int:
         """_delete_simple against a DIFFERENT file.
 
         `cutoff_last` is bound AFTER the batch size, for a statement whose
@@ -2542,7 +2550,7 @@ class RetentionEngine:
                 return total
             t0 = time.monotonic()
             try:
-                bound = tuple(params) + (self._batch_size,)
+                bound = tuple(params) + (int(batch) if batch else self._batch_size,)
                 if cutoff_last is not None:
                     bound += (cutoff_last,)
                 cur = conn.execute(sql, bound)
@@ -2834,7 +2842,7 @@ class RetentionEngine:
                     "DELETE FROM telemetry_samples_raw WHERE edge_record_id IN "
                     "(SELECT edge_record_id FROM telemetry_samples_raw "
                     " WHERE gateway_id=? AND sample_ts_utc<? ORDER BY sample_ts_utc LIMIT ?)",
-                    (gw, c), deadline, 0.005)
+                    (gw, c), deadline, 0.005, batch=TELEMETRY_PRUNE_CHUNK_ROWS)
             if n:
                 out["telemetry_samples_raw"] = n
             # One audit row per sample, so it doubles the cost of keeping
