@@ -5174,6 +5174,7 @@ function AppShell() {
     password: "",
     role: "viewer",
     email: "",
+    recovery_email: "",
     seats: [],
     view_ui: "app_readonly",
     permissions: buildRolePermissions("viewer")
@@ -5184,6 +5185,7 @@ function AppShell() {
     password: "",
     role: "viewer",
     email: "",
+    recovery_email: "",
     seats: null,
     view_ui: "app_readonly",
     permissions: buildRolePermissions("viewer")
@@ -21748,6 +21750,7 @@ const getGatewayHealth = (gateway) => {
       role: newUser.role,
       status: "active",
       email: String(newUserForm.email || ""),
+      recovery_email: String(newUserForm.recovery_email || "").trim(),
       mfa_enabled: false,
       modules: newUser.modules,
       permissions: newUser.permissions,
@@ -22377,6 +22380,7 @@ const getGatewayHealth = (gateway) => {
       password: "",
       role: String(user.role || "viewer"),
       email: String(user.email || ""),
+      recovery_email: String(user.recovery_email || ""),
       seats: Array.isArray(user.seats) ? [...user.seats] : null,
       view_ui: String(user.view_ui || "app_readonly"),
       permissions: normalizePermissions(user.permissions, user.role || "viewer"),
@@ -22414,6 +22418,7 @@ const getGatewayHealth = (gateway) => {
       role: String(editUserForm.role || "viewer"),
       status: "active",
       email: String(editUserForm.email || ""),
+      recovery_email: String(editUserForm.recovery_email || "").trim(),
       mfa_enabled: false,
       modules: deriveModuleKeysFromPermissions(normalizePermissions(editUserForm.permissions, editUserForm.role || "viewer")),
       permissions: normalizePermissions(editUserForm.permissions, editUserForm.role || "viewer"),
@@ -28468,7 +28473,7 @@ const getGatewayHealth = (gateway) => {
                       return (
                         <div key={u.username} className="trow">
                           <span style={{ fontWeight: 500 }}>{u.username}</span>
-                          <span style={{ fontSize: "0.82em", color: "var(--muted)" }}>{u.email || "-"}</span>
+                          <span style={{ fontSize: "0.82em", color: "var(--muted)" }}>{u.email || "-"}{u.recovery_email && u.recovery_email !== u.email ? ` · recovery: ${u.recovery_email}` : ""}</span>
                           <span>
                             <span className="role-badge">{u.role}</span>
                           </span>
@@ -32885,6 +32890,16 @@ const getGatewayHealth = (gateway) => {
                   placeholder="user@example.com"
                 />
               </label>
+              <label>
+                Recovery e-mail
+                <input
+                  type="email"
+                  value={newUserForm.recovery_email}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, recovery_email: e.target.value })}
+                  placeholder="where sign-in codes and resets are sent"
+                  title="The same as the e-mail above, or a different one. Codes and password resets go here."
+                />
+              </label>
             </div>
             {/* Seats */}
             {licenseSeats ? (
@@ -33036,6 +33051,17 @@ const getGatewayHealth = (gateway) => {
                   onChange={(e) => setEditUserForm({ ...editUserForm, email: e.target.value })}
                   disabled={!canManageUsers}
                   placeholder="user@example.com"
+                />
+              </label>
+              <label>
+                Recovery e-mail
+                <input
+                  type="email"
+                  value={editUserForm.recovery_email}
+                  onChange={(e) => setEditUserForm({ ...editUserForm, recovery_email: e.target.value })}
+                  disabled={!canManageUsers}
+                  placeholder="where sign-in codes and resets are sent"
+                  title="The same as the e-mail above, or a different one. Codes and password resets go here."
                 />
               </label>
             </div>

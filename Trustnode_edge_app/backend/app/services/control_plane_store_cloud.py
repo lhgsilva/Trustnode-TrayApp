@@ -841,10 +841,13 @@ class ControlPlaneStoreCloud(ControlPlaneStore):
                     status: str = "active", email: str = "",
                     mfa_enabled: bool = False,
                     modules: list[str] | None = None,
-                    permissions: dict[str, Any] | None = None) -> dict[str, Any]:
+                    permissions: dict[str, Any] | None = None,
+                    recovery_email: str | None = None) -> dict[str, Any]:
         """Postgres `mfa_enabled` is BOOLEAN, not INTEGER. Other than that
         the SQL is identical to the parent, but we re-issue it here so the
-        boolean conversion is explicit."""
+        boolean conversion is explicit. 2026-12-09: `recovery_email` is
+        written after the upsert, once the column exists (added on first
+        use, like the parent)."""
         from app.tenant import normalize_tenant_id
         tid = normalize_tenant_id(tenant_id)
         uname = str(username or "").strip()
@@ -888,6 +891,15 @@ class ControlPlaneStoreCloud(ControlPlaneStore):
                      str(status or "active"), str(email or ""), mfa_val,
                      modules_json, permissions_json, now, now),
                 )
+                if recovery_email is not None:
+                    if not self._table_has_column(conn, "cp_users", "recovery_email"):
+                        try:
+                            conn.execute("ALTER TABLE cp_users ADD COLUMN IF NOT EXISTS recovery_email TEXT")
+                        except Exception:
+                            pass
+                    if self._table_has_column(conn, "cp_users", "recovery_email"):
+                        conn.execute("UPDATE cp_users SET recovery_email=? WHERE tenant_id=? AND username=?",
+                                     (str(recovery_email or "").strip(), tid, uname))
                 row = conn.execute(
                     "SELECT * FROM cp_users WHERE tenant_id=? AND username=? LIMIT 1",
                     (tid, uname),

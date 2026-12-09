@@ -159,6 +159,21 @@ class ControlPlaneStore:
         except Exception:
             return False
 
+    def _ensure_cp_users_recovery_email_column(self, conn: sqlite3.Connection) -> bool:
+        """2026-12-09, owner's design: the login name is the username or a
+        login e-mail; the RECOVERY e-mail is a separate field, the same or
+        different, and it is the address Supabase Auth holds - codes and
+        resets go there."""
+        has_col = self._table_has_column(conn, "cp_users", "recovery_email")
+        if not has_col:
+            try:
+                conn.execute("ALTER TABLE cp_users ADD COLUMN recovery_email TEXT")
+                conn.commit()
+                has_col = True
+            except Exception:
+                has_col = self._table_has_column(conn, "cp_users", "recovery_email")
+        return has_col
+
     def _ensure_cp_users_customer_column(self, conn: sqlite3.Connection) -> bool:
         has_col = self._table_has_column(conn, "cp_users", "customer_id")
         if not has_col:
@@ -1442,7 +1457,7 @@ class ControlPlaneStore:
             return None
         return normalize_tenant_id(str(row[0] or ""))
 
-    def upsert_user(self, *, tenant_id: str, customer_id: str = "", username: str, password: str | None = None, role: str = "viewer", status: str = "active", email: str = "", mfa_enabled: bool = False, modules: list[str] | None = None, permissions: dict[str, Any] | None = None) -> dict[str, Any]:
+    def upsert_user(self, *, tenant_id: str, customer_id: str = "", username: str, password: str | None = None, role: str = "viewer", status: str = "active", email: str = "", mfa_enabled: bool = False, modules: list[str] | None = None, permissions: dict[str, Any] | None = None, recovery_email: str | None = None) -> dict[str, Any]:
         tid = normalize_tenant_id(tenant_id)
         uname = str(username or "").strip()
         cid = str(customer_id or "").strip()
@@ -1452,6 +1467,7 @@ class ControlPlaneStore:
         with self._lock:
             with self._connect() as conn:
                 has_customer_col = self._ensure_cp_users_customer_column(conn)
+                has_rec_col = self._ensure_cp_users_recovery_email_column(conn)
                 row = conn.execute("SELECT * FROM cp_users WHERE tenant_id=? AND username=?", (tid, uname)).fetchone()
                 if row:
                     updates = [
@@ -1475,6 +1491,9 @@ class ControlPlaneStore:
                     if cid and has_customer_col:
                         updates.append("customer_id=?")
                         params.append(cid)
+                    if recovery_email is not None and has_rec_col:
+                        updates.append("recovery_email=?")
+                        params.append(str(recovery_email or "").strip())
                     if password is not None and str(password) != "":
                         updates.append("password_hash=?")
                         params.append(self._hash_password(str(password)))
@@ -1519,6 +1538,9 @@ class ControlPlaneStore:
                                 now,
                             ),
                         )
+                if not row and recovery_email is not None and has_rec_col:
+                    conn.execute("UPDATE cp_users SET recovery_email=? WHERE tenant_id=? AND username=?",
+                                 (str(recovery_email or "").strip(), tid, uname))
                 conn.commit()
                 out = conn.execute("SELECT * FROM cp_users WHERE tenant_id=? AND username=?", (tid, uname)).fetchone()
         return dict(out) if out else {}
@@ -1541,6 +1563,8 @@ class ControlPlaneStore:
                              "created_utc", "updated_utc", "last_login_utc"])
                 if has_mcp_col:
                     cols.append("must_change_password")
+                if self._table_has_column(conn, "cp_users", "recovery_email"):
+                    cols.append("recovery_email")
                 if all_tenants:
                     sql = f"SELECT {', '.join(cols)} FROM cp_users ORDER BY tenant_id, username"
                     rows = conn.execute(sql).fetchall()

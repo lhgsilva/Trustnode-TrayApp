@@ -1013,3 +1013,26 @@ Gate on the running build (2026-12-09, round 2): 152 source checks, delivery
 196.5%, cadence max 0.7 s, holes 0, freshness p95 0.52 s, CPU p50 6%, log
 census none; `/api/health.control_plane` on the dev edge: backend local,
 cloud services off, reason no_cloud_database.
+
+### Same day, round 3: the recovery e-mail is its own field
+
+Owner: "the login username ... can be the user name or a email, and a
+separated field as recovery email, that can be the same or different of
+the login, this recovery one is the one that would get the recovery
+code" - editable on the portal for developer admins and customer users
+alike. `cp_users.recovery_email` (added by
+`_ensure_cp_users_recovery_email_column` on first use, both stores),
+`UserUpsertRequest.recovery_email`, the Users page's "Recovery e-mail"
+field in both forms. **Supabase Auth holds the recovery e-mail**: the
+account is created, renamed, verified at login and deleted under it
+(`recovery_email or email`); codes and resets go to it first, then the
+login e-mail, then the company contact. A login name may be any text -
+Supabase never sees it. The master is set up by
+`portal_master_recover.py` (login name, recovery e-mail and password at
+the prompt; never in the repo or in notes). Guarded in
+`test_portal_supabase_only.py` 2a. The edge-only session rule (section 9)
+does not run in portal mode: the VPS host carries a customer tenant and
+refused the developer admin with 403 minutes after the Supabase-only
+login shipped - measured live, fixed in 9b01232.
+Gate on the running build (2026-12-09, round 3): 152 source checks, delivery
+196.3%, cadence max 0.7 s, holes 0, freshness p95 0.52 s.

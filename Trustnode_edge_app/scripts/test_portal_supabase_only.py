@@ -143,6 +143,38 @@ def main() -> int:
         check(f"  {name} goes through Supabase first on the portal",
               "_portal_mode()" in seg and ("_portal_push_password(" in seg or "mirror_user_delete_sync(" in seg))
 
+    # ------------------------------------------------ 2a: the recovery e-mail is its own field
+    print("\nthe recovery e-mail (2026-12-09, owner): separate from the login name")
+    control_plane_store.upsert_user(tenant_id="default", username="Admin-master@trustnode", password="row-hash-9",
+                                    role="admin", status="active", email="", recovery_email="owner2@example.com")
+    rows = {r["username"]: r for r in control_plane_store.list_users(tenant_id="default")}
+    check("the field is stored and listed", rows.get("Admin-master@trustnode", {}).get("recovery_email") == "owner2@example.com",
+          rows.get("Admin-master@trustnode"))
+    u, addr = auth_router._lookup_user_email("Admin-master@trustnode")
+    check("  a code for that account goes to the recovery e-mail", addr == "owner2@example.com", addr)
+    u2, _ = auth_router._lookup_user_email("owner2@example.com")
+    check("  and the recovery e-mail finds the account too", bool(u2) and u2.get("username") == "Admin-master@trustnode", u2)
+    verified.clear()
+    cloud_services.portal_mode = lambda: True
+    cloud_services.cloud_services_enabled = lambda: True
+    auth_router._verify_against_supabase_auth = lambda uu, p, e="": (verified.append((uu, p, e)) or True)
+    _ast._configured_tenant_id = lambda: "tenant-cust-1"
+    try:
+        out = auth_router.login(SimpleNamespace(username="Admin-master@trustnode", password="pw"), req, resp)
+        check("  the portal login verifies that account under its recovery e-mail in Supabase",
+              out.get("ok") is True and verified and verified[-1][2] == "owner2@example.com", verified[-1:] or out)
+    finally:
+        auth_router._verify_against_supabase_auth = real_verify
+        cloud_services.portal_mode, cloud_services.cloud_services_enabled = real_portal, real_enabled
+        _ast._configured_tenant_id = real_conf
+    appjs = io.open(os.path.join(ROOT, "frontend", "src", "App.jsx"), encoding="utf-8").read()
+    check("the Users page carries the field in both forms and the payloads",
+          appjs.count("recovery_email") >= 8 and "Recovery e-mail" in appjs, appjs.count("recovery_email"))
+    cp_src = io.open(os.path.join(ROOT, "backend", "app", "routers", "control_plane.py"), encoding="utf-8").read()
+    check("  and Supabase Auth is given the recovery e-mail, not the login one",
+          'email=(payload.recovery_email or payload.email)' in cp_src
+          and 'row.get("recovery_email") or row.get("email")' in cp_src)
+
     # ------------------------------------------------ 2b: the emailed code as a login
     print("\nthe one-time code sent to the e-mail, as a way to sign in")
     real_vc = recovery_codes.verify_code

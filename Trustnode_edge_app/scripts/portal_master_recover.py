@@ -70,7 +70,10 @@ def main() -> int:
         return 2
     import requests
 
-    email = input("Master's real e-mail (where recovery codes will go): ").strip()
+    # 2026-12-09, owner: the login name is a username or a login e-mail; the
+    # RECOVERY e-mail is a separate field and is what Supabase Auth holds.
+    login_name = (input(f"Master's login name [{USERNAME}]: ").strip() or USERNAME)
+    email = input("Master's recovery e-mail (where codes and resets go): ").strip()
     if "@" not in email or email.lower().endswith("@trustnode.local"):
         print("a real, deliverable address is required")
         return 2
@@ -90,15 +93,16 @@ def main() -> int:
 
     # 2. the control-plane row (role, tenant, e-mail; the hash here lets the
     #    local path verify too, so the account is never blank-hashed)
-    row = store.upsert_user(tenant_id=TENANT, customer_id="", username=USERNAME, password=pw1,
-                            role=ROLE, status="active", email=email, mfa_enabled=False,
-                            modules=ADMIN_MODULES, permissions={"__all__": True})
-    print("cp_users:", json.dumps({k: row.get(k) for k in ("tenant_id", "username", "role", "status", "email")}))
+    row = store.upsert_user(tenant_id=TENANT, customer_id="", username=login_name, password=pw1,
+                            role=ROLE, status="active", email="", mfa_enabled=False,
+                            modules=ADMIN_MODULES, permissions={"__all__": True},
+                            recovery_email=email)
+    print("cp_users:", json.dumps({k: row.get(k) for k in ("tenant_id", "username", "role", "status", "email", "recovery_email")}))
 
     # 3. Supabase Auth: the user under the real e-mail, or the placeholder
     #    renamed to it; confirmed, unbanned, new password
     user = _find_auth_user(url, key, email) or _find_auth_user(url, key, PLACEHOLDER)
-    meta = {"username": USERNAME, "role": ROLE, "tenant_id": TENANT}
+    meta = {"username": login_name, "role": ROLE, "tenant_id": TENANT}
     if user:
         r = requests.put(f"{url}/auth/v1/admin/users/{user['id']}", headers=_admin_headers(key),
                          json={"email": email, "password": pw1, "email_confirm": True,
@@ -117,7 +121,7 @@ def main() -> int:
     # 4. the Lite profile the cloud RLS consults
     try:
         from app.services import lite_user_mirror as lum
-        ok = lum._upsert_lite_profile(user_id=user_id, tenant_id=TENANT, username=USERNAME,
+        ok = lum._upsert_lite_profile(user_id=user_id, tenant_id=TENANT, username=login_name,
                                       email=email, role=ROLE)
         print("lite_profiles:", "ok" if ok else "FAILED")
     except Exception as exc:  # noqa: BLE001
@@ -125,7 +129,7 @@ def main() -> int:
 
     # 5. the lockout
     try:
-        AuthStore().clear_failed_attempts(USERNAME)
+        AuthStore().clear_failed_attempts(login_name)
         print("lockout: cleared")
     except Exception as exc:  # noqa: BLE001
         print("lockout: could not clear:", exc)

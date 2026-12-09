@@ -220,6 +220,10 @@ class UserUpsertRequest(BaseModel):
     role: str = "viewer"
     status: str = "active"
     email: str = ""
+    #: 2026-12-09, owner: a separate RECOVERY e-mail, the same as or
+    #: different from the login e-mail. It is the address Supabase Auth
+    #: holds, so codes and resets go there.
+    recovery_email: str = ""
     mfa_enabled: bool = False
     modules: list[str] = Field(default_factory=list)
     permissions: dict[str, Any] = Field(default_factory=dict)
@@ -1618,7 +1622,8 @@ def _portal_push_password(tid: str, username: str, password: str, row: dict[str,
     """Portal: the new password goes to Supabase Auth now, or the request fails."""
     from app.services.lite_user_mirror import mirror_user_upsert_sync
     ok, why = mirror_user_upsert_sync(tenant_id=tid, username=username, password=password,
-                                      role=str(row.get("role") or "viewer"), email=str(row.get("email") or ""))
+                                      role=str(row.get("role") or "viewer"),
+                                      email=str(row.get("recovery_email") or row.get("email") or ""))
     if not ok:
         _audit(request, tenant_id=tid, action=action, outcome="supabase_failed",
                details={"username": username, "reason": why})
@@ -1671,7 +1676,7 @@ def upsert_user(payload: UserUpsertRequest, request: Request, tenant_id: str | N
         from app.services.lite_user_mirror import mirror_user_upsert_sync
         _ok, _why = mirror_user_upsert_sync(
             tenant_id=assigned_tenant, username=payload.username, password=payload.password,
-            role=payload.role, email=payload.email,
+            role=payload.role, email=(payload.recovery_email or payload.email),
         )
         if not _ok:
             _audit(request, tenant_id=assigned_tenant, action="user.upsert", outcome="supabase_failed",
@@ -1689,6 +1694,7 @@ def upsert_user(payload: UserUpsertRequest, request: Request, tenant_id: str | N
         mfa_enabled=payload.mfa_enabled,
         modules=payload.modules,
         permissions=payload.permissions,
+        recovery_email=payload.recovery_email,
     )
     row.pop("password_hash", None)
     _audit(request, tenant_id=assigned_tenant, action="user.upsert", outcome="ok",
@@ -1706,7 +1712,7 @@ def upsert_user(payload: UserUpsertRequest, request: Request, tenant_id: str | N
                 username=payload.username,
                 password=payload.password,
                 role=payload.role,
-                email=payload.email,
+                email=(payload.recovery_email or payload.email),
             )
         except Exception:
             pass
@@ -1758,7 +1764,8 @@ def delete_user(request: Request, username: str, tenant_id: str | None = None) -
         _existing = control_plane_store.get_user(tenant_id=tid, username=username) \
             if hasattr(control_plane_store, "get_user") else None
         _ok, _why = mirror_user_delete_sync(tenant_id=tid, username=username,
-                                            email=str((_existing or {}).get("email") or ""))
+                                            email=str((_existing or {}).get("recovery_email")
+                                                      or (_existing or {}).get("email") or ""))
         if not _ok:
             _audit(request, tenant_id=tid, action="user.delete", outcome="supabase_failed",
                    details={"username": username, "reason": _why})
@@ -1828,7 +1835,7 @@ def set_user_password(payload: UserSetPasswordRequest, request: Request, usernam
                 tenant_id=tid, username=username,
                 password=payload.password,
                 role=str(row.get("role") or "viewer"),
-                email=str(row.get("email") or ""),
+                email=str(row.get("recovery_email") or row.get("email") or ""),
             )
     except Exception:
         pass
@@ -1873,7 +1880,7 @@ def generate_temp_user_password(payload: UserTempPasswordRequest, request: Reque
                 tenant_id=tid, username=username,
                 password=plaintext,
                 role=str(row.get("role") or "viewer"),
-                email=str(row.get("email") or ""),
+                email=str(row.get("recovery_email") or row.get("email") or ""),
             )
     except Exception:
         pass

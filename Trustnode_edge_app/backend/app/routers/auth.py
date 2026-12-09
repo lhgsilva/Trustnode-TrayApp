@@ -83,7 +83,7 @@ def _portal_login(username: str, password: str, client_host: str, _remote: bool)
     ok = False
     if row and str(row.get("status") or "active") == "active":
         ok = _verify_against_supabase_auth(str(row.get("username") or username), password,
-                                           str(row.get("email") or ""))
+                                           str(row.get("recovery_email") or row.get("email") or ""))
     if not ok:
         logger.warning("Failed login attempt (portal): user=%s ip=%s", username, client_host)
         try:
@@ -1023,6 +1023,9 @@ def _cp_user_by_identifier(identifier: str) -> Optional[Dict[str, Any]]:
     for r in rows:
         if str(r.get("email") or "").strip().lower() == low:
             return dict(r)
+    for r in rows:
+        if str(r.get("recovery_email") or "").strip().lower() == low:
+            return dict(r)
     return None
 
 
@@ -1035,9 +1038,11 @@ def _recovery_address(u: Dict[str, Any]) -> str:
     exists for. One rule, one place.
     """
     from app.services import recovery_codes
-    own = str(u.get("email") or "").strip()
-    if recovery_codes.is_deliverable(own):
-        return own
+    # 2026-12-09, owner: the RECOVERY e-mail is its own field; the login
+    # e-mail is the fallback, then the company contact.
+    for _own in (str(u.get("recovery_email") or "").strip(), str(u.get("email") or "").strip()):
+        if recovery_codes.is_deliverable(_own):
+            return _own
     # Fall back to the company this edge belongs to. The tenant and customer
     # come from app_store.site_scope_key() - `tenant|customer|edge`, with a
     # missing customer written as the literal "-". That is THE implementation
