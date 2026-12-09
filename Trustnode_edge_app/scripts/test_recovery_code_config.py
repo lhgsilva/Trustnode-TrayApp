@@ -87,6 +87,11 @@ from app.services.control_plane_store import ControlPlaneStore  # noqa: E402
 
 os.environ["TRUSTNODE_SUPABASE_URL"] = FAKE_URL
 os.environ["TRUSTNODE_SUPABASE_ANON_KEY"] = FAKE_ANON
+# 2026-12-09: an edge talks to the cloud only with a licence loaded (the
+# owner's rule). An activated customer edge always has one - say so here,
+# since this scratch has no activation of its own.
+from app.services import cloud_services as _cs  # noqa: E402
+_cs._license_loaded = lambda: True
 
 
 class _Store(ControlPlaneStore):

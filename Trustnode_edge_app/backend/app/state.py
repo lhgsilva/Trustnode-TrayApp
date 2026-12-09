@@ -152,16 +152,37 @@ def _build_control_plane_store():
             from app.services.control_plane_store_cloud import ControlPlaneStoreCloud
             return ControlPlaneStoreCloud()
         except Exception as exc:  # pragma: no cover
-            # Fall back to local on any import failure so the service keeps
-            # running rather than refusing to boot. The exception is logged
-            # via stderr — visible in journalctl.
+            # 2026-12-09: this used to fall back to the local SQLite copy,
+            # silently - the portal then served stale customers and logins
+            # from a file nobody maintained (the "May snapshot" incident). In
+            # cloud mode the cloud is the only copy: the service still boots,
+            # /api/health says why, and every control-plane call answers 503
+            # naming the cause instead of answering from the wrong store.
             import logging
             logging.getLogger(__name__).exception(
-                "control_plane_store: cloud backend failed to initialise, "
-                "falling back to local SQLite. error=%s", exc,
-            )
-            return ControlPlaneStore()
+                "control_plane_store: cloud backend failed to initialise: %s", exc)
+            return ControlPlaneUnavailable(f"{type(exc).__name__}: {exc}")
     return ControlPlaneStore()
+
+
+class ControlPlaneUnavailable:
+    """Stands in for the cloud control plane when it could not be opened.
+    Any call raises a 503 that names the cause; `reason` is read by
+    /api/health."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = str(reason or "unknown")
+        self.unavailable = True
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        from fastapi import HTTPException
+
+        def _raise(*a, **k):
+            raise HTTPException(status_code=503,
+                                detail=f"control plane unavailable: {self.reason}")
+        return _raise
 
 
 print("[trustnode][boot] state: building ControlPlaneStore", flush=True)

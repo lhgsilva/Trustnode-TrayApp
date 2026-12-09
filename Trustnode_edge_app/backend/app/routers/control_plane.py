@@ -1598,6 +1598,33 @@ def list_users(request: Request, tenant_id: str | None = None) -> dict[str, Any]
     return {"ok": True, "tenant_id": tid, "rows": control_plane_store.list_users(tenant_id=tid)}
 
 
+def _portal_mode() -> bool:
+    try:
+        from app.services import cloud_services as _cs
+        return bool(_cs.portal_mode())
+    except Exception:
+        return False
+
+
+def _random_row_password() -> str:
+    """A control-plane row on the portal never holds the real password and
+    is never blank-hashed (a blank hash authenticates a blank password)."""
+    import secrets as _secrets
+    return _secrets.token_urlsafe(32)
+
+
+def _portal_push_password(tid: str, username: str, password: str, row: dict[str, Any], request: Request,
+                          action: str) -> None:
+    """Portal: the new password goes to Supabase Auth now, or the request fails."""
+    from app.services.lite_user_mirror import mirror_user_upsert_sync
+    ok, why = mirror_user_upsert_sync(tenant_id=tid, username=username, password=password,
+                                      role=str(row.get("role") or "viewer"), email=str(row.get("email") or ""))
+    if not ok:
+        _audit(request, tenant_id=tid, action=action, outcome="supabase_failed",
+               details={"username": username, "reason": why})
+        raise HTTPException(status_code=503, detail=f"The password could not be set in Supabase Auth: {why}")
+
+
 @router.post("/users")
 def upsert_user(payload: UserUpsertRequest, request: Request, tenant_id: str | None = None) -> dict[str, Any]:
     # Per-customer tenancy: the user lives on the customer's tenant, not
@@ -1633,11 +1660,29 @@ def upsert_user(payload: UserUpsertRequest, request: Request, tenant_id: str | N
         raise
     except Exception:
         pass
+    # 2026-12-09, owner's design: on the portal Supabase Auth is the only
+    # password store. The account is created or updated THERE FIRST, in this
+    # request, and a failure fails the request - no row is written that
+    # Supabase does not know. The control-plane row then carries role,
+    # tenant and e-mail and a RANDOM hash (never blank, never the password).
+    _portal = _portal_mode()
+    _row_password = payload.password
+    if _portal:
+        from app.services.lite_user_mirror import mirror_user_upsert_sync
+        _ok, _why = mirror_user_upsert_sync(
+            tenant_id=assigned_tenant, username=payload.username, password=payload.password,
+            role=payload.role, email=payload.email,
+        )
+        if not _ok:
+            _audit(request, tenant_id=assigned_tenant, action="user.upsert", outcome="supabase_failed",
+                   details={"username": payload.username, "reason": _why})
+            raise HTTPException(status_code=503, detail=f"The account could not be saved in Supabase Auth: {_why}")
+        _row_password = _random_row_password() if payload.password else None
     row = control_plane_store.upsert_user(
         tenant_id=assigned_tenant,
         customer_id=payload.customer_id,
         username=payload.username,
-        password=payload.password,
+        password=_row_password,
         role=payload.role,
         status=payload.status,
         email=payload.email,
@@ -1648,21 +1693,23 @@ def upsert_user(payload: UserUpsertRequest, request: Request, tenant_id: str | N
     row.pop("password_hash", None)
     _audit(request, tenant_id=assigned_tenant, action="user.upsert", outcome="ok",
            details={"username": payload.username, "assigned_tenant": assigned_tenant})
-    # Mirror the user to Supabase Auth + lite_profiles so the same login
-    # works in the cloud Lite app under the same tenant. Best-effort —
-    # the local save above is the source of truth; cloud mirror is a
-    # convenience and never blocks this endpoint.
-    try:
-        from app.services.lite_user_mirror import mirror_user_upsert
-        mirror_user_upsert(
-            tenant_id=assigned_tenant,
-            username=payload.username,
-            password=payload.password,
-            role=payload.role,
-            email=payload.email,
-        )
-    except Exception:
-        pass
+    # On an edge: mirror the user to Supabase Auth + lite_profiles so the
+    # same login works in the cloud Lite app under the same tenant.
+    # Best-effort there - the local save above is the edge's source of
+    # truth (it must sign people in with no internet), and the mirror only
+    # runs once the edge has a cloud database and a licence.
+    if not _portal:
+        try:
+            from app.services.lite_user_mirror import mirror_user_upsert
+            mirror_user_upsert(
+                tenant_id=assigned_tenant,
+                username=payload.username,
+                password=payload.password,
+                role=payload.role,
+                email=payload.email,
+            )
+        except Exception:
+            pass
     # Cloud cp_users mirror — only when this edge runs in `local`
     # control-plane mode (cloud-mode already writes directly to Supabase
     # via control_plane_store_cloud). Without this hop, edge-created
@@ -1703,16 +1750,30 @@ def delete_user(request: Request, username: str, tenant_id: str | None = None) -
     tid = _scoped_tenant(request, tenant_id, require_admin_write=True)
     if str(username or "").strip().lower() == "admin":
         raise HTTPException(status_code=400, detail="builtin_admin_cannot_be_deleted")
+    # 2026-12-09: on the portal the Supabase Auth account goes FIRST; a
+    # failure leaves the row, so the account is never half-deleted into a
+    # state where it can still sign in to Lite but not be seen here.
+    if _portal_mode():
+        from app.services.lite_user_mirror import mirror_user_delete_sync
+        _existing = control_plane_store.get_user(tenant_id=tid, username=username) \
+            if hasattr(control_plane_store, "get_user") else None
+        _ok, _why = mirror_user_delete_sync(tenant_id=tid, username=username,
+                                            email=str((_existing or {}).get("email") or ""))
+        if not _ok:
+            _audit(request, tenant_id=tid, action="user.delete", outcome="supabase_failed",
+                   details={"username": username, "reason": _why})
+            raise HTTPException(status_code=503, detail=f"The account could not be removed from Supabase Auth: {_why}")
     deleted = control_plane_store.delete_user(tenant_id=tid, username=username)
     if not deleted:
         _audit(request, tenant_id=tid, action="user.delete", outcome="not_found", details={"username": username})
         raise HTTPException(status_code=404, detail="user_not_found")
     _audit(request, tenant_id=tid, action="user.delete", outcome="ok", details={"username": username})
     # Drop the mirrored Supabase Auth account so the deleted user can't
-    # log into Lite anymore. Best-effort.
+    # log into Lite anymore. Best-effort (edge only; the portal did it above).
     try:
         from app.services.lite_user_mirror import mirror_user_delete
-        mirror_user_delete(tenant_id=tid, username=username)
+        if not _portal_mode():
+            mirror_user_delete(tenant_id=tid, username=username)
     except Exception:
         pass
     # Cloud cp_users delete in local-mode control plane (same rationale
@@ -1740,24 +1801,35 @@ def set_user_password(payload: UserSetPasswordRequest, request: Request, usernam
     tid = _scoped_tenant(request, tenant_id, require_admin_write=True)
     if not str(payload.password or "").strip():
         raise HTTPException(status_code=400, detail="password_required")
+    _portal = _portal_mode()
+    if _portal:
+        # 2026-12-09: Supabase Auth first, or the request fails; the row
+        # keeps a random hash so the host never holds the real password.
+        _existing = control_plane_store.get_user(tenant_id=tid, username=username) \
+            if hasattr(control_plane_store, "get_user") else None
+        if not _existing:
+            raise HTTPException(status_code=404, detail="user_not_found")
+        _portal_push_password(tid, username, payload.password, _existing, request, "user.password.set")
     row = control_plane_store.set_user_password(
         tenant_id=tid, username=username,
-        password=payload.password, must_change=bool(payload.must_change),
+        password=_random_row_password() if _portal else payload.password,
+        must_change=bool(payload.must_change),
     )
     if row is None:
         raise HTTPException(status_code=404, detail="user_not_found")
     _audit(request, tenant_id=tid, action="user.password.set", outcome="ok",
            details={"username": username, "must_change": bool(payload.must_change)})
-    # Mirror the new password to Supabase Auth so the same credential
+    # Edge: mirror the new password to Supabase Auth so the same credential
     # works in Lite without re-saving the user from the edge UI.
     try:
         from app.services.lite_user_mirror import mirror_user_upsert
-        mirror_user_upsert(
-            tenant_id=tid, username=username,
-            password=payload.password,
-            role=str(row.get("role") or "viewer"),
-            email=str(row.get("email") or ""),
-        )
+        if not _portal:
+            mirror_user_upsert(
+                tenant_id=tid, username=username,
+                password=payload.password,
+                role=str(row.get("role") or "viewer"),
+                email=str(row.get("email") or ""),
+            )
     except Exception:
         pass
     return {"ok": True, "tenant_id": tid, "row": row}
@@ -1778,9 +1850,17 @@ def generate_temp_user_password(payload: UserTempPasswordRequest, request: Reque
     if result is None:
         raise HTTPException(status_code=404, detail="user_not_found")
     plaintext, row = result
+    _portal = _portal_mode()
+    if _portal:
+        # 2026-12-09: the temporary password is installed in Supabase Auth
+        # now, or the request fails; the row then keeps a random hash so the
+        # host never holds the password it just handed out.
+        _portal_push_password(tid, username, plaintext, row, request, "user.password.temp")
+        control_plane_store.set_user_password(tenant_id=tid, username=username,
+                                              password=_random_row_password(), must_change=True)
     _audit(request, tenant_id=tid, action="user.password.temp", outcome="ok",
            details={"username": username})
-    # Mirror to Supabase Auth so the user can use the temp password to
+    # Edge: mirror to Supabase Auth so the user can use the temp password to
     # log into Lite right away (must_change_password is an edge concept
     # — the Lite app shows the change-password modal on first login by
     # reading the flag from /api/auth/login when used through the edge,
@@ -1788,12 +1868,13 @@ def generate_temp_user_password(payload: UserTempPasswordRequest, request: Reque
     # in to Lite once. Mirror keeps the credentials in sync regardless).
     try:
         from app.services.lite_user_mirror import mirror_user_upsert
-        mirror_user_upsert(
-            tenant_id=tid, username=username,
-            password=plaintext,
-            role=str(row.get("role") or "viewer"),
-            email=str(row.get("email") or ""),
-        )
+        if not _portal:
+            mirror_user_upsert(
+                tenant_id=tid, username=username,
+                password=plaintext,
+                role=str(row.get("role") or "viewer"),
+                email=str(row.get("email") or ""),
+            )
     except Exception:
         pass
     return {"ok": True, "tenant_id": tid, "row": row,

@@ -3872,11 +3872,15 @@ export async function requestLoginCode(identifier) {
   return res.json();
 }
 
-export async function verifyLoginCode(identifier, code) {
+// purpose: "recover" (default - a short session that opens "set your
+// password") or "signin" (2026-12-09: the code IS the login; a normal
+// session, no password asked for).
+export async function verifyLoginCode(identifier, code, purpose = "recover") {
   const res = await fetchWithTimeout(`${getApiBase()}/api/auth/login-code/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ identifier: String(identifier || ""), code: String(code || "") })
+    body: JSON.stringify({ identifier: String(identifier || ""), code: String(code || ""),
+                           purpose: String(purpose || "recover") })
   });
   await ensureOk(res, "That code is not valid");
   const body = await res.json();

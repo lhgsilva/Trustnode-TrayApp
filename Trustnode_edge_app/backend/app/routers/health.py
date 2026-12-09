@@ -67,8 +67,31 @@ def _refresh_once() -> None:
         "at": _time.monotonic(),
         "routing": routing,
         "license": license_summary,
+        "control_plane": _collect_control_plane(),
         "state": "ready",
     }
+
+
+def _collect_control_plane() -> dict:
+    """2026-12-09: where the control plane lives and whether it answers.
+    In cloud mode a store that could not open is reported here, never
+    silently replaced by the local file."""
+    out = {"backend": "local", "available": True, "reason": "", "cloud_services": True, "cloud_services_reason": ""}
+    try:
+        from app.services import cloud_services as _cs
+        out["backend"] = "cloud" if _cs.portal_mode() else "local"
+        ok, why = _cs.edge_cloud_services_enabled()
+        out["cloud_services"], out["cloud_services_reason"] = bool(ok), str(why or "")
+    except Exception:
+        pass
+    try:
+        from app.state import control_plane_store as _cps
+        if getattr(_cps, "unavailable", False):
+            out["available"] = False
+            out["reason"] = str(getattr(_cps, "reason", "") or "unknown")
+    except Exception:
+        pass
+    return out
 
 
 def _refresher_loop() -> None:
@@ -167,6 +190,7 @@ async def health() -> dict:
         "integrity": integrity,
         "historian_read_routing": snap["routing"],
         "license_summary": snap["license"],
+        "control_plane": snap.get("control_plane") or {},
         # 2026-08-22: which workspace this process is actually serving. When a
         # data-dir override points the app at an EMPTY store while the machine's
         # usual workspace holds data, an operator sees "all my data is gone".

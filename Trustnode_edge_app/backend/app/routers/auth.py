@@ -34,8 +34,13 @@ def _verify_against_supabase_auth(username: str, password: str, email: str = "")
     """
     import os
     import requests
-    sb_url = (os.environ.get("TRUSTNODE_SUPABASE_URL") or "").strip().rstrip("/")
-    sb_anon = (os.environ.get("TRUSTNODE_SUPABASE_ANON_KEY") or "").strip()
+    # 2026-12-09, owner: on an edge the cloud is only there once a cloud
+    # database is configured and a licence is loaded. No request before.
+    from app.services import cloud_services as _cs
+    if not _cs.cloud_services_enabled():
+        return False
+    from app.services import recovery_codes as _rc0
+    sb_url, sb_anon = _rc0.supabase_config()
     if not sb_url or not sb_anon:
         return False
     # 2026-12-09: an account that carries a REAL address (the developer
@@ -53,6 +58,51 @@ def _verify_against_supabase_auth(username: str, password: str, email: str = "")
         return r.status_code == 200
     except Exception:
         return False
+
+
+def _portal_login(username: str, password: str, client_host: str, _remote: bool) -> Dict[str, Any]:
+    """The portal's login: Supabase Auth is the ONLY password store.
+
+    2026-12-09, owner's design: "I don't want any login and credentials to
+    be managed by the VPS or locally, everything is to be managed by
+    Supabase." On the portal (control plane = cloud) nothing on the host
+    verifies or holds a password: the account's role and tenant come from
+    the control-plane row, the password is checked by Supabase Auth with the
+    anon key, and the break-glass master and the local user store are not
+    consulted at all. The row may live in any tenant - the portal is never
+    an activated edge, so the `default`-row rule for edges does not apply.
+    """
+    try:
+        from app.services import seats as _seats
+        resolved = _seats.resolve_login_identity(username)
+        if resolved and resolved != username:
+            username = resolved
+    except Exception:
+        pass
+    row = _cp_user_by_identifier(username)
+    ok = False
+    if row and str(row.get("status") or "active") == "active":
+        ok = _verify_against_supabase_auth(str(row.get("username") or username), password,
+                                           str(row.get("email") or ""))
+    if not ok:
+        logger.warning("Failed login attempt (portal): user=%s ip=%s", username, client_host)
+        try:
+            auth_store.record_login(username, ok=False, remote_ip=client_host, detail="invalid_credentials")
+        except Exception:
+            pass
+        if _remote:
+            _until = auth_store.record_failed_attempt(username)
+            if _until:
+                raise HTTPException(status_code=423, detail=f"Account temporarily locked after repeated failures. Try again after {_until} UTC.")
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return {
+        "username": row.get("username"),
+        "role": row.get("role"),
+        "permissions": row.get("permissions") or {},
+        "modules": row.get("modules") or [],
+        "tenant_id": row.get("tenant_id"),
+        "must_change_password": row.get("must_change_password"),
+    }
 
 
 def _check_rate_limit(ip: str):
@@ -290,6 +340,14 @@ def login(payload: LoginRequest, request: Request, response: Response) -> Dict[s
                 pass
             raise HTTPException(status_code=423, detail=f"Account temporarily locked after repeated failures. Try again after {_locked_until} UTC.")
 
+    # 0. The portal: Supabase Auth only (2026-12-09). Nothing below runs
+    #    there - no break-glass master, no local store, no local hash.
+    from app.services import cloud_services as _cs
+    if _cs.portal_mode():
+        hit = _portal_login(username, password, client_host, _remote)
+        username = str(hit.get("username") or username)
+        return _finish_login(hit, username, client_host, _remote, request, response)
+
     # 1. Master-admin break-glass account. Works on every install, even
     #    a brand-new one where AuthStore is empty. ENV-overridable.
     master_user, master_pass = _master_admin_credentials()
@@ -465,6 +523,12 @@ def login(payload: LoginRequest, request: Request, response: Response) -> Dict[s
                 raise HTTPException(status_code=423, detail=f"Account temporarily locked after repeated failures. Try again after {_until} UTC.")
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
+    return _finish_login(hit, username, client_host, _remote, request, response)
+
+
+def _finish_login(hit: Dict[str, Any], username: str, client_host: str, _remote: bool,
+                  request: Request, response: Response) -> Dict[str, Any]:
+    """Mint the session for a verified account - the same tail for every path."""
     user_public = _edge_session(_public_user(hit), username=username, client_host=client_host)
     # Operator 2026-06-23: enforce `max_view_users` for view-role logins.
     # Admins, engineers, and master-admin are NOT counted. Failure of
@@ -743,6 +807,10 @@ class _CodeRequestPayload(BaseModel):
 class _CodeVerifyPayload(BaseModel):
     identifier: str = ""
     code: str = ""
+    #: "recover" (default): a short session that opens "set your password".
+    #: "signin" (2026-12-09, owner): the code IS the login - a normal
+    #: session, no password asked for, the modern passwordless sign-in.
+    purpose: str = "recover"
 
 
 class _CodeResetPayload(BaseModel):
@@ -934,7 +1002,7 @@ def _cp_user_by_identifier(identifier: str) -> Optional[Dict[str, Any]]:
     if not ident:
         return None
     try:
-        rows = list(control_plane_store.list_users(tenant_id=None) or [])
+        rows = list(control_plane_store.list_users(all_tenants=True) or [])
     except Exception:
         return None
     low = ident.lower()
@@ -1072,6 +1140,18 @@ def login_code_verify(payload: _CodeVerifyPayload, request: Request,
             pass
         # Same answer as a wrong password, for the same reason.
         raise HTTPException(status_code=401, detail="That code is not valid")
+    if str(payload.purpose or "").strip().lower() == "signin":
+        # 2026-12-09, owner: the one-time code as a way to SIGN IN, not only
+        # to recover. Supabase verified the code for this address, so this
+        # is a normal session - same tail as a password login, same TTL,
+        # same audit - with nothing to reset afterwards.
+        try:
+            auth_store.record_login(str(user.get("username") or identifier), ok=True,
+                                    remote_ip=client_host, detail="login_code_signin")
+        except Exception:
+            pass
+        return _finish_login(user, str(user.get("username") or identifier), client_host,
+                             _client_is_remote(client_host), request, response)
     user_public = _edge_session(_public_user(user), username=str(user.get("username") or ""),
                                 client_host=client_host)
     # Recovery is deliberately short-lived and carries `pwreset`, which is

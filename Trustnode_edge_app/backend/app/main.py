@@ -1350,7 +1350,16 @@ async def _deferred_startup() -> None:
             data = bootstrap.get("data") if isinstance(bootstrap.get("data"), dict) else bootstrap
             cand = data.get("app_settings") if isinstance(data, dict) else None
             if isinstance(cand, dict): app_settings = cand
-        puller = build_cp_users_puller(control_plane_store, app_settings)
+        # 2026-12-09, owner: an edge talks to the cloud only once a cloud
+        # database is configured and a licence is loaded. The portal never
+        # pulls (it is the source).
+        from app.services import cloud_services as _cs
+        _cloud_ok, _cloud_why = _cs.edge_cloud_services_enabled()
+        if _cs.portal_mode() or not _cloud_ok:
+            puller = None
+            print(f"[trustnode][boot] cp_users puller not started: {'portal' if _cs.portal_mode() else _cloud_why}", flush=True)
+        else:
+            puller = build_cp_users_puller(control_plane_store, app_settings)
         if puller is not None:
             # Skip on the VPS itself — pointless self-loop.
             self_loop = False

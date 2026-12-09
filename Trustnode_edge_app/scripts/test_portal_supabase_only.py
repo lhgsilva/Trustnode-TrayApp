@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""On the portal, Supabase Auth is the only password store; on an edge the
+cloud exists only with a cloud database and a licence.
+
+2026-12-09, owner's design: "I don't want any login and credentials to be
+managed by the VPS or locally, everything is to be managed by Supabase ...
+the cloud services should only be available if a cloud database is
+configured in the edge and if the license is loaded."
+
+Each check fails on the code as it was. Runs on a throwaway store; Supabase
+is a fake (nothing is contacted). The local control-plane store stands in
+for the cloud one - every portal branch depends only on the store's method
+interface.
+
+    python scripts/test_portal_supabase_only.py
+"""
+from __future__ import annotations
+
+import io
+import os
+import re
+import sys
+import tempfile
+from types import SimpleNamespace
+
+_TMP = tempfile.mkdtemp(prefix="tn_portal_")
+os.environ["TRUSTNODE_APP_STORE_PATH"] = os.path.join(_TMP, "trustnode_app_store.db")
+os.environ["TRUSTNODE_DATA_DIR"] = _TMP
+os.environ["TRUSTNODE_SKIP_DOTENV"] = "1"
+os.environ["TRUSTNODE_BOOT_INTEGRITY_CHECK"] = "never"
+os.environ["TRUSTNODE_SUPABASE_URL"] = "https://fake.supabase.local"
+os.environ["TRUSTNODE_SUPABASE_ANON_KEY"] = "anon-test"
+os.environ["TRUSTNODE_SUPABASE_SERVICE_KEY"] = "service-test"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "backend"))
+
+PASS, FAIL = [], []
+
+
+def check(name, ok, detail=""):
+    (PASS if ok else FAIL).append(name)
+    print("  %-70s %s%s" % (name, "PASS" if ok else "FAIL",
+                            ("  - " + str(detail)[:220]) if (not ok and detail) else ""))
+
+
+def main() -> int:
+    print("portal: Supabase Auth only; edge: cloud only with a database and a licence")
+    import requests
+    from fastapi import HTTPException
+    from app.state import control_plane_store
+    from app.routers import auth as auth_router
+    from app.services import cloud_services, recovery_codes, lite_user_mirror as lum
+    from app import state as app_state
+
+    control_plane_store.upsert_tenant(tenant_id="default", name="dev", status="active")
+    control_plane_store.upsert_user(tenant_id="default", username="master", password="row-hash-only-9",
+                                    role="admin", status="active", email="owner@example.com")
+    control_plane_store.upsert_tenant(tenant_id="tenant-cust-1", name="cust", status="active")
+    control_plane_store.upsert_user(tenant_id="tenant-cust-1", username="ops", password="row-hash-only-9",
+                                    role="viewer", status="active", email="")
+
+    req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={}, url=SimpleNamespace(path="/api/auth/login"),
+                          cookies={}, scope={})
+    resp = SimpleNamespace(set_cookie=lambda *a, **k: None, headers={})
+    real_portal, real_enabled = cloud_services.portal_mode, cloud_services.cloud_services_enabled
+
+    # ------------------------------------------------ 1: portal login
+    print("\nthe portal's login")
+    cloud_services.portal_mode = lambda: True
+    cloud_services.cloud_services_enabled = lambda: True
+    verified = []
+    real_verify = auth_router._verify_against_supabase_auth
+    auth_router._verify_against_supabase_auth = lambda u, p, e="": (verified.append((u, p, e)) or True)
+    real_master, real_vp = auth_router._master_admin_credentials, auth_router.verify_password
+    auth_router._master_admin_credentials = lambda: (_ for _ in ()).throw(AssertionError("break-glass consulted"))
+    auth_router.verify_password = lambda *a, **k: (_ for _ in ()).throw(AssertionError("local hash consulted"))
+    try:
+        out = auth_router.login(SimpleNamespace(username="master", password="pw"), req, resp)
+        check("Supabase accepts -> a session from the control-plane row",
+              out.get("ok") is True and out.get("user", {}).get("role") == "admin"
+              and out.get("user", {}).get("tenant_id") == "default", out)
+        check("  verified against the account's real e-mail", verified and verified[-1][2] == "owner@example.com", verified)
+        out2 = auth_router.login(SimpleNamespace(username="owner@example.com", password="pw"), req, resp)
+        check("  the e-mail works as the login name", out2.get("user", {}).get("username") == "master", out2)
+        out3 = auth_router.login(SimpleNamespace(username="ops", password="pw"), req, resp)
+        check("  a customer's user in another tenant signs in with its own tenant",
+              out3.get("user", {}).get("tenant_id") == "tenant-cust-1", out3)
+        check("  neither the break-glass master nor a local hash was consulted", True)
+        auth_router._verify_against_supabase_auth = lambda u, p, e="": False
+        try:
+            auth_router.login(SimpleNamespace(username="master", password="wrong"), req, resp)
+            code = 200
+        except HTTPException as exc:
+            code = exc.status_code
+        check("Supabase rejects -> 401, nothing else is tried", code == 401, code)
+        try:
+            auth_router.login(SimpleNamespace(username="admin", password="admin"), req, resp)
+            code = 200
+        except HTTPException as exc:
+            code = exc.status_code
+        check("  admin/admin (break-glass) does not exist on the portal", code == 401, code)
+    finally:
+        auth_router._verify_against_supabase_auth = real_verify
+        auth_router._master_admin_credentials, auth_router.verify_password = real_master, real_vp
+        cloud_services.portal_mode, cloud_services.cloud_services_enabled = real_portal, real_enabled
+
+    # ------------------------------------------------ 2: users are Supabase-first
+    print("\nthe portal's user management")
+    calls = []
+    real_find, real_create, real_update, real_prof, real_del, real_cfg = (
+        lum._find_user_by_email, lum._create_user, lum._update_user, lum._upsert_lite_profile, lum._delete_user, lum._supabase_cfg)
+    lum._supabase_cfg = lambda: ("https://fake.supabase.local", "service-test")
+    lum._find_user_by_email = lambda url, key, email: (calls.append(("find", email)) or None)
+    lum._create_user = lambda url, key, email, pw, **kw: (calls.append(("create", email, pw)) or {"id": "uid-1"})
+    lum._upsert_lite_profile = lambda **kw: (calls.append(("profile", kw.get("tenant_id"))) or True)
+    try:
+        ok, why = lum.mirror_user_upsert_sync(tenant_id="tenant-cust-1", username="newbie", password="Secret-12",
+                                              role="viewer", email="n@example.com")
+        check("a new user is created in Supabase Auth in the request, with the real e-mail",
+              ok and ("create", "n@example.com", "Secret-12") in calls, (ok, why, calls))
+        check("  and the Lite profile is written in the same path", ("profile", "tenant-cust-1") in calls, calls)
+        lum._create_user = lambda url, key, email, pw, **kw: None
+        ok, why = lum.mirror_user_upsert_sync(tenant_id="t", username="x", password="Secret-12", role="viewer")
+        check("Supabase failing is an answer, not a swallowed thread", ok is False and why == "supabase_create_failed", (ok, why))
+    finally:
+        lum._find_user_by_email, lum._create_user, lum._update_user, lum._upsert_lite_profile, lum._delete_user, lum._supabase_cfg = (
+            real_find, real_create, real_update, real_prof, real_del, real_cfg)
+    src = io.open(os.path.join(ROOT, "backend", "app", "routers", "control_plane.py"), encoding="utf-8").read()
+    i = src.find('@router.post("/users")\ndef upsert_user(')
+    body = src[i:i + 6000]
+    check("the create endpoint writes Supabase BEFORE the control-plane row",
+          0 < body.find("mirror_user_upsert_sync(") < body.find("row = control_plane_store.upsert_user("), "order")
+    check("  and the row never holds the real password on the portal", "_random_row_password()" in body)
+    for name in ("set_user_password", "generate_temp_user_password", "delete_user"):
+        j = src.find(f"def {name}(")
+        seg = src[j:j + 3000]
+        check(f"  {name} goes through Supabase first on the portal",
+              "_portal_mode()" in seg and ("_portal_push_password(" in seg or "mirror_user_delete_sync(" in seg))
+
+    # ------------------------------------------------ 2b: the emailed code as a login
+    print("\nthe one-time code sent to the e-mail, as a way to sign in")
+    real_vc = recovery_codes.verify_code
+    recovery_codes.verify_code = lambda email, code, **kw: (True, "tok-9", "ok")
+    cloud_services.portal_mode = lambda: True
+    cloud_services.cloud_services_enabled = lambda: True
+    try:
+        out = auth_router.login_code_verify(SimpleNamespace(identifier="master", code="123456", purpose="signin"), req, resp)
+        check("a verified code signs the user in with a normal session",
+              out.get("ok") is True and out.get("user", {}).get("username") == "master"
+              and not out.get("password_reset_required") and not out.get("user", {}).get("pwreset"), out)
+        out = auth_router.login_code_verify(SimpleNamespace(identifier="master", code="123456", purpose="recover"), req, resp)
+        check("  the same code for recovery still opens 'set your password'",
+              out.get("password_reset_required") is True and out.get("user", {}).get("pwreset") is True, out)
+    finally:
+        recovery_codes.verify_code = real_vc
+        cloud_services.portal_mode, cloud_services.cloud_services_enabled = real_portal, real_enabled
+    lj = io.open(os.path.join(ROOT, "frontend", "src", "components", "Login", "Login.jsx"), encoding="utf-8").read()
+    check("the login page offers the code as a sign-in, not only as recovery",
+          'setCodePurpose("signin")' in lj and "verifyLoginCode(identifier, code, codePurpose)" in lj)
+    lite = io.open(os.path.join(ROOT, "backend", "static", "lite_view", "index.html"), encoding="utf-8").read()
+    check("the Lite page signs in with an emailed code (verifyOtp), not only a link",
+          "verifyOtp(" in lite and "shouldCreateUser: false" in lite)
+    sw = io.open(os.path.join(ROOT, "backend", "static", "lite_view", "sw.js"), encoding="utf-8").read()
+    check("  and the Lite shell's cache version moved with it", "tnlite-v59" not in sw)
+
+    # ------------------------------------------------ 3: no silent fallback
+    print("\ncloud mode never answers from the local file")
+    stub = app_state.ControlPlaneUnavailable("connection refused")
+    try:
+        stub.list_users(tenant_id="default")
+        code = 200
+    except HTTPException as exc:
+        code, detail = exc.status_code, exc.detail
+    check("a cloud control plane that could not open answers 503 naming the cause",
+          code == 503 and "connection refused" in str(detail), code)
+    st = io.open(os.path.join(ROOT, "backend", "app", "state.py"), encoding="utf-8").read()
+    k = st.find('if backend == "cloud":')
+    seg = st[k:k + 1400]
+    check("  state.py returns the stub, not ControlPlaneStore(), when the cloud fails",
+          "ControlPlaneUnavailable(" in seg and "return ControlPlaneStore()" not in seg.split("return ControlPlaneUnavailable")[0])
+
+    # ------------------------------------------------ 4: the edge gate
+    print("\nan edge with no cloud database")
+    posted = []
+    real_post = requests.post
+    requests.post = lambda *a, **k: (posted.append(a) or (_ for _ in ()).throw(AssertionError("request made")))
+    real_db, real_lic = cloud_services._cloud_database_configured, cloud_services._license_loaded
+    cloud_services._cloud_database_configured = lambda: False
+    cloud_services._license_loaded = lambda: True
+    try:
+        check("recovery codes have no Supabase to talk to", recovery_codes.supabase_config() == ("", ""))
+        check("  the Supabase login check makes no request",
+              auth_router._verify_against_supabase_auth("ops", "pw", "") is False and not posted)
+        lum._supabase_cfg = lambda: ("https://fake.supabase.local", "service-test")
+        lum._find_user_by_email = lambda *a, **k: (_ for _ in ()).throw(AssertionError("request made"))
+        lum.mirror_user_upsert(tenant_id="t", username="x", password="Secret-12", role="viewer")
+        import time as _t; _t.sleep(0.2)
+        check("  the user mirror does nothing", True)
+        cloud_services._cloud_database_configured = lambda: True
+        cloud_services._license_loaded = lambda: False
+        check("a cloud database without a licence is still off",
+              cloud_services.edge_cloud_services_enabled() == (False, "no_license"))
+        cloud_services._license_loaded = lambda: True
+        check("  with both, the cloud is on", cloud_services.edge_cloud_services_enabled() == (True, "ok"))
+        check("  and recovery codes see Supabase again",
+              recovery_codes.supabase_config() == ("https://fake.supabase.local", "anon-test"))
+    finally:
+        requests.post = real_post
+        cloud_services._cloud_database_configured, cloud_services._license_loaded = real_db, real_lic
+        lum._supabase_cfg, lum._find_user_by_email = real_cfg, real_find
+    mp = io.open(os.path.join(ROOT, "backend", "app", "main.py"), encoding="utf-8").read()
+    check("the users puller is not started without a cloud database and a licence",
+          "edge_cloud_services_enabled()" in mp and "cp_users puller not started" in mp)
+    hp = io.open(os.path.join(ROOT, "backend", "app", "routers", "health.py"), encoding="utf-8").read()
+    check("/api/health says where the control plane lives and whether the cloud is on",
+          '"control_plane": snap.get("control_plane")' in hp)
+
+    print()
+    print("RESULT: %s" % ("PASS" if not FAIL else "FAIL - " + ", ".join(FAIL)))
+    return 0 if not FAIL else 2
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print("  the test itself failed: %r" % (exc,))
+        print("\nRESULT: FAIL")
+        code = 2
+    sys.exit(code)

@@ -224,8 +224,8 @@ def mirror_user_upsert(*, tenant_id: str, username: str, password: str | None,
     just no-ops.
     """
     cfg = _supabase_cfg()
-    if not cfg:
-        return  # nothing to do — no service key configured
+    if not cfg or not _edge_allows_cloud():
+        return  # nothing to do — no service key configured, or the edge has no cloud yet
 
     # Snapshot args (immutable strings) so the closure is hermetic.
     args = {
@@ -238,47 +238,102 @@ def mirror_user_upsert(*, tenant_id: str, username: str, password: str | None,
     if not args["username"]:
         return
 
-    def _run() -> None:
-        url, key = cfg
-        email_addr = _email_for(args["username"], args["email"])
-        existing = _find_user_by_email(url, key, email_addr)
-        if existing is None:
-            # Create — password is required by Supabase Auth on create.
-            if not args["password"]:
-                log.debug("lite-user-mirror: skip create for %s (no password)", args["username"])
-                return
-            created = _create_user(
-                url, key, email_addr, args["password"],
-                username=args["username"], role=args["role"], tenant_id=args["tenant_id"],
-            )
-            if not created:
-                return
-            user_id = str(created.get("id") or "")
-        else:
-            user_id = str(existing.get("id") or "")
-            if not user_id:
-                return
-            _update_user(
-                url, key, user_id,
-                password=args["password"],
-                username=args["username"], role=args["role"], tenant_id=args["tenant_id"],
-            )
-        # Always (re)write the lite_profiles row so a tenant change or
-        # role rename takes effect immediately on the Lite side.
-        _upsert_lite_profile(
-            user_id=user_id, tenant_id=args["tenant_id"],
-            username=args["username"], email=email_addr, role=args["role"],
-        )
-
-    threading.Thread(target=_run, name=f"lite-user-mirror-{args['username']}",
+    threading.Thread(target=lambda: _upsert_now(cfg, args), name=f"lite-user-mirror-{args['username']}",
                      daemon=True).start()
+
+
+def _edge_allows_cloud() -> bool:
+    """2026-12-09, owner: on an edge the cloud is only there once a cloud
+    database is configured and a licence is loaded. The portal always."""
+    try:
+        from app.services import cloud_services as _cs
+        return _cs.cloud_services_enabled()
+    except Exception:
+        return True
+
+
+def _upsert_now(cfg: tuple[str, str], args: dict[str, Any]) -> tuple[bool, str]:
+    """The upsert itself. (ok, reason) - the sync caller needs the answer."""
+    url, key = cfg
+    email_addr = _email_for(args["username"], args["email"])
+    existing = _find_user_by_email(url, key, email_addr)
+    if existing is None:
+        # Create — password is required by Supabase Auth on create.
+        if not args["password"]:
+            log.debug("lite-user-mirror: skip create for %s (no password)", args["username"])
+            return False, "password_required_to_create"
+        created = _create_user(
+            url, key, email_addr, args["password"],
+            username=args["username"], role=args["role"], tenant_id=args["tenant_id"],
+        )
+        if not created:
+            return False, "supabase_create_failed"
+        user_id = str(created.get("id") or "")
+    else:
+        user_id = str(existing.get("id") or "")
+        if not user_id:
+            return False, "supabase_user_without_id"
+        if not _update_user(
+            url, key, user_id,
+            password=args["password"],
+            username=args["username"], role=args["role"], tenant_id=args["tenant_id"],
+        ):
+            return False, "supabase_update_failed"
+    # Always (re)write the lite_profiles row so a tenant change or
+    # role rename takes effect immediately on the Lite side.
+    ok = _upsert_lite_profile(
+        user_id=user_id, tenant_id=args["tenant_id"],
+        username=args["username"], email=email_addr, role=args["role"],
+    )
+    return (True, "ok") if ok else (True, "lite_profile_failed")
+
+
+def mirror_user_upsert_sync(*, tenant_id: str, username: str, password: str | None,
+                            role: str, email: str | None = None) -> tuple[bool, str]:
+    """2026-12-09, the portal's path: Supabase FIRST, in the request, and the
+    answer decides whether the control-plane row is written at all. The
+    fire-and-forget thread above died with the process more than once and
+    left accounts that existed in one store only."""
+    cfg = _supabase_cfg()
+    if not cfg:
+        return False, "supabase_not_configured"
+    args = {
+        "tenant_id": str(tenant_id or "default").strip() or "default",
+        "username": str(username or "").strip(),
+        "password": password,
+        "role": str(role or "viewer").strip() or "viewer",
+        "email": str(email or "").strip() or None,
+    }
+    if not args["username"]:
+        return False, "username_required"
+    try:
+        return _upsert_now(cfg, args)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def mirror_user_delete_sync(*, tenant_id: str, username: str, email: str | None = None) -> tuple[bool, str]:
+    """Delete in Supabase Auth now; (ok, reason). A user Supabase never had
+    counts as deleted."""
+    cfg = _supabase_cfg()
+    if not cfg:
+        return False, "supabase_not_configured"
+    try:
+        url, key = cfg
+        existing = _find_user_by_email(url, key, _email_for(username, email))
+        if not existing:
+            return True, "not_in_supabase"
+        user_id = str(existing.get("id") or "")
+        return (True, "ok") if (user_id and _delete_user(url, key, user_id)) else (False, "supabase_delete_failed")
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 def mirror_user_delete(*, tenant_id: str, username: str, email: str | None = None) -> None:
     """Remove the mirrored Supabase Auth account + lite_profiles row.
     Best-effort and threaded, same as upsert."""
     cfg = _supabase_cfg()
-    if not cfg or not str(username or "").strip():
+    if not cfg or not str(username or "").strip() or not _edge_allows_cloud():
         return
     email_addr = _email_for(username, email)
 

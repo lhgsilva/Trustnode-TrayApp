@@ -58,12 +58,18 @@ def main() -> int:
 
     real_post = requests.post
     requests.post = fake_post
+    # 2026-12-09: on an edge the Supabase check only runs with a cloud
+    # database and a licence; this section is about the address it sends.
+    from app.services import cloud_services as _cs
+    real_enabled = _cs.cloud_services_enabled
+    _cs.cloud_services_enabled = lambda: True
     try:
         auth_router._verify_against_supabase_auth("master", "pw", "owner@example.com")
         auth_router._verify_against_supabase_auth("master", "pw", "master@trustnode.local")
         auth_router._verify_against_supabase_auth("master", "pw", "")
     finally:
         requests.post = real_post
+        _cs.cloud_services_enabled = real_enabled
     check("a real address is sent as the Supabase login",
           posted and posted[0][1].get("email") == "owner@example.com", posted[:1])
     check("  the placeholder still maps to <username>@trustnode.local",

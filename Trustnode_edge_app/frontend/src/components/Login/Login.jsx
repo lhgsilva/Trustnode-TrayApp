@@ -51,6 +51,9 @@ export const Login = ({
   });
   const [forgotOpen, setForgotOpen] = useState(false);
   const [forgotStep, setForgotStep] = useState("ask");   // "ask" | "code"
+  // 2026-12-09: the same emailed code serves two purposes. "recover" opens
+  // "set your password" afterwards; "signin" is the passwordless login.
+  const [codePurpose, setCodePurpose] = useState("recover");
   const [codeReadiness, setCodeReadiness] = useState(null);
   const [forgotBusy, setForgotBusy] = useState(false);
   const [edgeRegisterForm, setEdgeRegisterForm] = useState(() => {
@@ -210,15 +213,16 @@ export const Login = ({
     setForgotBusy(true);
     setForgotResult("");
     try {
-      const res = await verifyLoginCode(identifier, code);
+      const res = await verifyLoginCode(identifier, code, codePurpose);
       const user = res?.user || null;
       if (!user) {
         setForgotResult("That code is not valid.");
         return;
       }
-      // The code signed them in. The session is short and flagged, so the
-      // app opens "set your password" rather than a dashboard - they still
-      // do not know a password they can use next time.
+      // "signin": the code was the login and this is a normal session.
+      // "recover": the session is short and flagged, so the app opens
+      // "set your password" rather than a dashboard - they still do not
+      // know a password they can use next time.
       setForgotResult("");
       setForgotOpen(false);
       onLoginSuccess?.(user);
@@ -692,7 +696,15 @@ export const Login = ({
                 <button
                   className="forgot-link"
                   type="button"
-                  onClick={openForgot}
+                  onClick={() => { setCodePurpose("signin"); openForgot(); }}
+                  title="Sign in with a one-time code sent to the e-mail on your account - no password needed"
+                >
+                  Email me a code
+                </button>
+                <button
+                  className="forgot-link"
+                  type="button"
+                  onClick={() => { setCodePurpose("recover"); openForgot(); }}
                 >
                   Forgot password?
                 </button>

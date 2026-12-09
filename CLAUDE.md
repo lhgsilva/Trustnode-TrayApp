@@ -961,3 +961,55 @@ Where things are: portal https://trustnode.lsapps.app/portal (username
 project `tsfreqjcrgbxdwvmxeuk`. The portal deploys on push to `main`.
 Gate on the running build (2026-12-09): 151 source checks, delivery 196.8%,
 cadence max 0.7 s, holes 0, freshness p95 0.49 s, CPU p50 6%, log census none.
+
+## 17. Credentials live in Supabase; the host only hosts — 2026-12-09
+
+Owner's design: "I don't want any login and credentials to be managed by
+the VPS or locally, everything is to be managed by Supabase database, auth
+and recovery, for both admin access to the portal ... and customer users
+... the VPS is only hosting our app ... the cloud services should only be
+available if a cloud database is configured in the edge and if the license
+is loaded." And: the one-time code sent to the e-mail as a way to SIGN IN,
+on the portal and on the Lite client view.
+
+One module decides both questions (`services/cloud_services.py`):
+
+- **`portal_mode()`** - the control plane resolves to `cloud`. Then
+  `/api/auth/login` takes ONE path (`_portal_login`): the row from the
+  control plane (any tenant, by username or e-mail), the password checked
+  by Supabase Auth with the anon key, the session minted by the same
+  `_finish_login` tail every path uses. No break-glass master, no local
+  user store, no local hash. The Users page is Supabase FIRST, in the
+  request, and a Supabase failure fails the request (`mirror_user_upsert_sync`,
+  `mirror_user_delete_sync`); the control-plane row carries role, tenant and
+  e-mail and a RANDOM hash, never the password, never blank. In cloud mode a
+  control plane that cannot open is `ControlPlaneUnavailable`: every call
+  answers 503 naming the cause and `/api/health.control_plane` says so -
+  never the local file again (the "May snapshot" incident).
+- **`edge_cloud_services_enabled()`** - a licence loaded (`package_key`) AND
+  a cloud to talk to: a cloud database target, or the Supabase endpoints
+  activation delivered (so a customer edge can still ask for a recovery
+  code, the 2026-10-22 rule). Until then the Lite user mirror,
+  the users puller, recovery codes and the Supabase login check make no
+  request. Activation and the local edge-link endpoint stay ungated: that
+  is how a licence arrives (section 7). The edge keeps signing in with no
+  internet from its own cache, as the 2026-11-04 rule requires.
+- **The code is a login, not only a recovery.** `/login-code/verify` takes
+  `purpose`: `signin` mints a normal session; `recover` keeps the short
+  `pwreset` session that opens "set your password". The login page offers
+  "Email me a code" beside "Forgot password?"; the Lite page sends
+  `signInWithOtp` (no user creation) and verifies with `verifyOtp` type
+  `email`. **Supabase must send the code, not only a link: the Magic Link
+  e-mail template needs `{{ .Token }}`** (Supabase -> Authentication ->
+  Email templates). `CACHE_VERSION` moved to `tnlite-v60-email-code`.
+
+Moving the control plane: `scripts/copy_control_plane_to_cloud.py` on the
+portal server (dry run, then `--apply`): inserts only rows the cloud lacks,
+never overwrites, re-counts, and refuses to call itself complete while any
+table is short. Then the target is switched to cloud (Portal ->
+Infrastructure). The only thing the host must know is which Supabase:
+URL, anon key, service key. `test_portal_supabase_only.py` guards all of it.
+Gate on the running build (2026-12-09, round 2): 152 source checks, delivery
+196.5%, cadence max 0.7 s, holes 0, freshness p95 0.52 s, CPU p50 6%, log
+census none; `/api/health.control_plane` on the dev edge: backend local,
+cloud services off, reason no_cloud_database.

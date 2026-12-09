@@ -72,6 +72,16 @@ def supabase_config() -> Tuple[str, str]:
     public by design - it ships inside every browser bundle and is protected
     by row-level security, not by secrecy.
     """
+    # 2026-12-09, owner: on an edge the cloud exists only once a cloud
+    # database is configured and a licence is loaded; before that no code is
+    # requested and no login is checked against Supabase. The portal is
+    # always enabled.
+    try:
+        from app.services import cloud_services as _cs
+        if not _cs.cloud_services_enabled():
+            return "", ""
+    except Exception:
+        pass
     url = (os.environ.get("TRUSTNODE_SUPABASE_URL") or "").strip().rstrip("/")
     anon = (os.environ.get("TRUSTNODE_SUPABASE_ANON_KEY") or "").strip()
     if url and anon:

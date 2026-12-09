@@ -5157,16 +5157,36 @@ function LoginCard({ theme, onToggleTheme, onSignedIn }) {
       setBusy(false);
     }
   };
+  // 2026-12-09, owner: the modern way in - a one-time code sent to the
+  // e-mail, verified here, no password. Supabase mints the session; the
+  // code is also how "Forgot password?" gets someone back in (they change
+  // the password from inside once signed in).
+  const [codeSent, setCodeSent] = useState(false);
+  const [code, setCode] = useState("");
   const sendMagic = async () => {
     if (!user.trim()) { setErr("Type your email above first"); return; }
     try {
       const { error } = await supabase.auth.signInWithOtp({
         email: user.trim(),
-        options: { emailRedirectTo: window.location.href },
+        options: { shouldCreateUser: false },
       });
       if (error) throw error;
-      setErr("Check your inbox for the sign-in link.");
+      setCodeSent(true);
+      setErr("Check your inbox for the 6-digit code and type it below.");
     } catch (e) { setErr(e.message || String(e)); }
+  };
+  const verifyCode = async () => {
+    if (busy) return;
+    if (!user.trim() || !code.trim()) { setErr("Type the 6-digit code from your email"); return; }
+    setBusy(true); setErr("");
+    try {
+      const { data, error } = await supabase.auth.verifyOtp({ email: user.trim(), token: code.trim(), type: "email" });
+      if (error) throw error;
+      onSignedIn(data.session);
+    } catch (e) {
+      setErr(e && e.message ? e.message : String(e));
+      setBusy(false);
+    }
   };
   return h("div", { className: `login-container theme-${theme}` },
     h("div", { className: "auth-card" },
@@ -5210,13 +5230,22 @@ function LoginCard({ theme, onToggleTheme, onSignedIn }) {
             show ? icEyeOpen() : icEyeClosed())
         )
       ),
+      codeSent ? h("label", null,
+        h("span", null, "6-digit code from your email"),
+        h("input", {
+          inputMode: "numeric", autoComplete: "one-time-code", maxLength: 10, placeholder: "123456",
+          value: code, onChange: (e) => setCode(e.target.value),
+          onKeyDown: (e) => { if (e.key === "Enter") verifyCode(); }
+        })
+      ) : null,
       h("div", { className: "auth-error" }, err),
-      h("button", {
-        className: "btn btn-primary auth-submit",
-        onClick: submit, disabled: busy,
-      }, busy ? "Signing in…" : "Sign in to TrustNode Lite"),
+      codeSent
+        ? h("button", { className: "btn btn-primary auth-submit", onClick: verifyCode, disabled: busy },
+            busy ? "Checking…" : "Verify code and sign in")
+        : h("button", { className: "btn btn-primary auth-submit", onClick: submit, disabled: busy },
+            busy ? "Signing in…" : "Sign in to TrustNode Lite"),
       h("button", { className: "btn-ghost-link", type: "button", onClick: sendMagic },
-        "Email me a magic link instead")
+        codeSent ? "Send another code" : "Email me a one-time code instead")
     )
   );
 }
