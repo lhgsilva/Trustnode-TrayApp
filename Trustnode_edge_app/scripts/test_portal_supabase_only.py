@@ -74,6 +74,11 @@ def main() -> int:
     real_master, real_vp = auth_router._master_admin_credentials, auth_router.verify_password
     auth_router._master_admin_credentials = lambda: (_ for _ in ()).throw(AssertionError("break-glass consulted"))
     auth_router.verify_password = lambda *a, **k: (_ for _ in ()).throw(AssertionError("local hash consulted"))
+    # 2026-12-09, measured live: the host's configured tenant is a customer
+    # on the VPS, and the EDGE rule refused the developer admin with 403.
+    from app.state import app_store as _ast
+    real_conf = _ast._configured_tenant_id
+    _ast._configured_tenant_id = lambda: "tenant-cust-1"
     try:
         out = auth_router.login(SimpleNamespace(username="master", password="pw"), req, resp)
         check("Supabase accepts -> a session from the control-plane row",
@@ -103,6 +108,7 @@ def main() -> int:
         auth_router._verify_against_supabase_auth = real_verify
         auth_router._master_admin_credentials, auth_router.verify_password = real_master, real_vp
         cloud_services.portal_mode, cloud_services.cloud_services_enabled = real_portal, real_enabled
+        _ast._configured_tenant_id = real_conf
 
     # ------------------------------------------------ 2: users are Supabase-first
     print("\nthe portal's user management")

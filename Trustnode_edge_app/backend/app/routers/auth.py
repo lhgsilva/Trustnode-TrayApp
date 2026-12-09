@@ -250,6 +250,17 @@ def _edge_session(user_public: Dict[str, Any], *, recovery: bool = False,
     Returns the session with the tenant it runs as, or raises 403 with the
     reason. Called wherever this router mints a token (2026-11-04)."""
     from app.tenant import edge_session_decision, edge_session_refusal_text
+    # 2026-12-09, measured on the live portal right after the Supabase-only
+    # login shipped: the master got 403 "This is a TrustNode developer
+    # account. It cannot sign in to a customer edge". The rule is an EDGE
+    # rule (section 9); the portal is never an activated edge, and its
+    # accounts run as the tenant of their own row.
+    try:
+        from app.services import cloud_services as _cs
+        if _cs.portal_mode():
+            return user_public
+    except Exception:                                          # noqa: BLE001
+        pass
     try:
         from app.state import app_store as _st
         conf = _st._configured_tenant_id()                     # noqa: SLF001
