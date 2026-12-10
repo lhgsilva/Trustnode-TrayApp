@@ -11,16 +11,36 @@
 //     node scripts/test_dashboard_layout.mjs
 
 import {
-  compactWidgets,
-  normalizeWidgets,
-  packWidgetsReadingOrder,
+  compactWidgets as fineCompact,
+  normalizeWidgets as fineNormalize,
+  packWidgetsReadingOrder as finePack,
   clampCarouselSeconds,
-  findFirstFreeSpot,
-  previewDropRect,
-  reflowWidgetsForResize,
-  reflowWidgetsForMoveToPoint,
+  findFirstFreeSpot as fineFreeSpot,
+  previewDropRect as finePreview,
+  reflowWidgetsForResize as fineResize,
+  reflowWidgetsForMoveToPoint as fineMoveToPoint,
+  toFineWidgets,
+  fromFineWidgets,
+  LAYOUT_GRID_SUBDIV,
+  LAYOUT_GRID_COLS,
 } from "../frontend/src/components/Dashboard/layoutUtils.js";
 import { readFileSync } from "node:fs";
+
+// 2026-12-10: the layout engine runs on a grid LAYOUT_GRID_SUBDIV times finer
+// than the saved 40 x 40 cell (the designer converts at its boundary). The
+// contract below is written in SAVED cells - what an operator's dashboard
+// holds - so every engine call goes through the same conversion the designer
+// does: saved -> fine -> engine -> saved. Every assertion is unchanged.
+const S = LAYOUT_GRID_SUBDIV;
+const rectToSaved = (r) => (r ? { ...r, x: r.x / S, y: r.y / S, w: r.w / S, h: r.h / S } : r);
+const normalizeWidgets = (list) => fromFineWidgets(fineNormalize(toFineWidgets(list)));
+const compactWidgets = (list) => fromFineWidgets(fineCompact(toFineWidgets(list)));
+const packWidgetsReadingOrder = (list) => fromFineWidgets(finePack(toFineWidgets(list)));
+const findFirstFreeSpot = (size, placed, sy = 0, sx = 0) =>
+  rectToSaved(fineFreeSpot({ w: size.w * S, h: size.h * S }, toFineWidgets(placed), sy * S, sx * S));
+const previewDropRect = (list, id, x, y) => rectToSaved(finePreview(toFineWidgets(list), id, x * S, y * S));
+const reflowWidgetsForResize = (list, id, w, h) => fromFineWidgets(fineResize(toFineWidgets(list), id, w * S, h * S));
+const reflowWidgetsForMoveToPoint = (list, id, x, y) => fromFineWidgets(fineMoveToPoint(toFineWidgets(list), id, x * S, y * S));
 
 let pass = 0;
 const fail = [];
@@ -350,6 +370,52 @@ function row(n) {
         && /min=[{]DASHBOARD_CAROUSEL_MIN_S[}]/.test(designer)
         && designer.split("clampCarouselSeconds(").length - 1 >= 4,
         "uses of the shared rule: " + (designer.split("clampCarouselSeconds(").length - 1));
+}
+
+{
+  // 2026-12-10, requested: "the grid step is too coarse". The saved unit did
+  // NOT change (the LAN/Lite view draws x/y/w/h on a 40-column grid); the
+  // designer works on a finer sub-grid and keeps the fine position in
+  // config.grid_fine. Existing dashboards must come back byte-identical.
+  check("fine grid: the designer's grid is finer than the saved one",
+        S >= 2 && LAYOUT_GRID_COLS === 40 * S, "subdiv " + S + ", cols " + LAYOUT_GRID_COLS);
+  const saved = [
+    { id: "k1", type: "value_kpi", title: "KPI", color: "#16a34a", x: 0, y: 0, w: 6, h: 4, config: { tag_name: "T" } },
+    { id: "c1", type: "line_chart", title: "Chart", color: "#16a34a", x: 6, y: 0, w: 10, h: 8, config: {} },
+  ];
+  const round = fromFineWidgets(toFineWidgets(saved));
+  check("fine grid: a saved board round-trips unchanged (no new key)",
+        JSON.stringify(round) === JSON.stringify(saved), JSON.stringify(round));
+  const fine = toFineWidgets(saved);
+  check("fine grid: a saved widget scales exactly (same pixels)",
+        fine[0].x === 0 && fine[0].w === 6 * S && fine[1].x === 6 * S && fine[1].h === 8 * S);
+  // An operator nudges the chart a quarter cell right and makes it a bit wider.
+  const nudged = fine.map((w) => (w.id === "c1" ? { ...w, x: 6 * S + 1, w: 10 * S + 2 } : w));
+  const out = fromFineWidgets(nudged);
+  const c1 = out.find((w) => w.id === "c1");
+  check("fine grid: a fine position is kept in config.grid_fine",
+        c1.config.grid_fine && c1.config.grid_fine.x === 6 * S + 1 && c1.config.grid_fine.w === 10 * S + 2,
+        JSON.stringify(c1.config.grid_fine));
+  check("fine grid: x/y/w/h stay whole saved cells for every other reader",
+        [c1.x, c1.y, c1.w, c1.h].every(Number.isInteger) && c1.x + c1.w <= 40, `${c1.x},${c1.y},${c1.w},${c1.h}`);
+  const back = toFineWidgets(out).find((w) => w.id === "c1");
+  check("fine grid: the fine position comes back on load", back.x === 6 * S + 1 && back.w === 10 * S + 2);
+  check("fine grid: the KPI next to it saved without the new key",
+        !("grid_fine" in out.find((w) => w.id === "k1").config));
+  // Something that does not know grid_fine (an older build) moved the widget:
+  // its saved cell no longer matches, so the cell wins and the stale key is ignored.
+  const moved2 = out.map((w) => (w.id === "c1" ? { ...w, x: 20, y: 10 } : w));
+  const reloaded = toFineWidgets(moved2).find((w) => w.id === "c1");
+  check("fine grid: a stale grid_fine is ignored when the cell changed",
+        reloaded.x === 20 * S && reloaded.y === 10 * S, `${reloaded.x},${reloaded.y}`);
+  // And snapping back to a whole cell drops the key again.
+  const snapped = fromFineWidgets(toFineWidgets(out).map((w) => (w.id === "c1" ? { ...w, x: 6 * S, w: 10 * S } : w)));
+  check("fine grid: back on a whole cell, the key is removed",
+        !("grid_fine" in snapped.find((w) => w.id === "c1").config));
+  // The fine engine places a moved widget on the fine cell it was dropped on.
+  const dropFine = fineMoveToPoint(toFineWidgets(saved), "k1", 20 * S + 3, 12 * S + 1);
+  const k1 = dropFine.find((w) => w.id === "k1");
+  check("fine grid: a drop lands on the exact fine cell", k1.x === 20 * S + 3 && k1.y === 12 * S + 1, `${k1.x},${k1.y}`);
 }
 
 console.log("");

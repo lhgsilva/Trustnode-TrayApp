@@ -554,6 +554,10 @@ SOURCE_CHECKS = [
     ("a dashboard profile is one batch; the trigger start reads only what it needs", "test_dashboard_batch_and_trigger.py"),
     ("a profile switch is light and a chart never flicks", "test_dashboard_profile_switch_light.mjs"),
     ("the live chart keeps its picture (jsdom)", "test_dashboard_charts_live_light.mjs"),
+    ("report trends have no gaps unless asked to break where collection stopped", "test_report_chart_no_false_gaps.py"),
+    ("whole-minute aggregate buckets from the rollup equal the raw grouping", "test_agg_bucket_rollup_exact.py"),
+    ("a trigger chart finds the same run from the changes-only read as from raw", "test_trigger_changes_only.py"),
+    ("dashboard widget title, text style, divider, text card and fine grid options", "test_dashboard_widget_style_options.mjs"),
     # 2026-10-20 storage work: the archive that let 7.8 GB of legacy files
     # go without losing the 10.6M readings only they still held; the four
     # retention dials that were declared and read by nothing; and the

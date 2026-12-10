@@ -1674,6 +1674,7 @@ export async function getAppStoreHistorianRange({
   timeoutMs = 15000,
   maxAttempts = 3,
   dataFilter = "",          // 2026-11-16: the data filter, JSON text
+  changesOnly = false,      // 2026-12-10: only the rows where the value changed (trigger charts)
 } = {}) {
   const params = new URLSearchParams();
   if (fromUtc) params.set("from_utc", String(fromUtc));
@@ -1685,6 +1686,8 @@ export async function getAppStoreHistorianRange({
   if (tag) params.set("tag", String(tag));
   if (dataFilter) params.set("data_filter", typeof dataFilter === "string" ? dataFilter : JSON.stringify(dataFilter));
   if (typeof preferCloud === "boolean") params.set("prefer_cloud", preferCloud ? "true" : "false");
+  // An edge without the flag ignores it and answers raw rows: same result.
+  if (changesOnly) params.set("changes_only", "1");
   // A cloud-edge read goes to another place: never batched.
   if (!cloudEdge) {
     const viaBatch = await historianBatched("range", _paramsObject(params));

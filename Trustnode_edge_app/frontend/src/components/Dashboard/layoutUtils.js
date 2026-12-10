@@ -1,12 +1,108 @@
 import { cleanDataFilter } from "../DataFilter/dataFilter.js";
 import {
-  DASHBOARD_GRID_COLS,
-  DASHBOARD_GRID_ROWS,
-  DASHBOARD_GRID_VIRTUAL_ROWS,
+  DASHBOARD_GRID_COLS as SAVED_GRID_COLS,
+  DASHBOARD_GRID_ROWS as SAVED_GRID_ROWS,
+  DASHBOARD_GRID_VIRTUAL_ROWS as SAVED_GRID_VIRTUAL_ROWS,
+  DASHBOARD_GRID_SUBDIV,
   WIDGET_TYPES,
   getWidgetMeta,
   newWidgetId,
 } from "./widgetRegistry.js";
+
+// 2026-12-10: every layout function in this file works on the FINE grid
+// (DASHBOARD_GRID_SUBDIV x the saved 40 x 40 cell). Saved widgets are turned
+// into fine units by toFineWidgets() and back by fromFineWidgets(); the
+// designer does both at its boundary, so nothing that READS a saved layout
+// (the Lite view, older builds, the widget cards) ever sees a fine unit.
+const GRID_SUBDIV = Math.max(1, Math.floor(Number(DASHBOARD_GRID_SUBDIV) || 1));
+const DASHBOARD_GRID_COLS = SAVED_GRID_COLS * GRID_SUBDIV;
+const DASHBOARD_GRID_ROWS = SAVED_GRID_ROWS * GRID_SUBDIV;
+const DASHBOARD_GRID_VIRTUAL_ROWS = SAVED_GRID_VIRTUAL_ROWS * GRID_SUBDIV;
+export const LAYOUT_GRID_SUBDIV = GRID_SUBDIV;
+export const LAYOUT_GRID_COLS = DASHBOARD_GRID_COLS;
+export const LAYOUT_GRID_ROWS = DASHBOARD_GRID_ROWS;
+export const LAYOUT_GRID_VIRTUAL_ROWS = DASHBOARD_GRID_VIRTUAL_ROWS;
+
+function _num(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+// The whole saved cell a fine rectangle is nearest to. Width/height are at
+// least one cell and the column span never runs past the 40th column, so a
+// reader of the saved layout always gets something it can draw.
+export function coarseRectOfFine(f) {
+  const S = GRID_SUBDIV;
+  const w = Math.max(1, Math.min(SAVED_GRID_COLS, Math.round((Number(f?.w) || S) / S)));
+  const h = Math.max(1, Math.round((Number(f?.h) || S) / S));
+  const x = Math.max(0, Math.min(SAVED_GRID_COLS - w, Math.round((Number(f?.x) || 0) / S)));
+  const y = Math.max(0, Math.round((Number(f?.y) || 0) / S));
+  return { x, y, w, h };
+}
+
+function _fineIsCurrent(widget) {
+  const f = widget?.config?.grid_fine;
+  if (!f || typeof f !== "object") return false;
+  const fx = _num(f.x), fy = _num(f.y), fw = _num(f.w), fh = _num(f.h);
+  if (fx === null || fy === null || fw === null || fh === null || fw < 1 || fh < 1) return false;
+  // Trusted only while it still agrees with the saved cell. A widget moved by
+  // something that does not know about grid_fine (an older build, a re-place
+  // on collision) has a different cell, and then the cell wins.
+  const c = coarseRectOfFine({ x: fx, y: fy, w: fw, h: fh });
+  return c.x === Number(widget.x) && c.y === Number(widget.y)
+    && c.w === Number(widget.w) && c.h === Number(widget.h);
+}
+
+// Saved list -> fine units. A widget never fine-tuned scales exactly by
+// SUBDIV, so it lands on the same pixels it always did.
+export function toFineWidgets(list) {
+  if (!Array.isArray(list)) return [];
+  const S = GRID_SUBDIV;
+  return list.map((w) => {
+    if (!w || typeof w !== "object" || !("type" in w)) return w;
+    if (_fineIsCurrent(w)) {
+      const f = w.config.grid_fine;
+      return { ...w, x: Number(f.x), y: Number(f.y), w: Number(f.w), h: Number(f.h) };
+    }
+    const scale = (v) => (_num(v) === null ? v : Number(v) * S);
+    return { ...w, x: scale(w.x), y: scale(w.y), w: scale(w.w), h: scale(w.h) };
+  });
+}
+
+// Fine list -> saved shape: x/y/w/h in whole cells, plus config.grid_fine ONLY
+// when the widget is not on a whole cell. A layout nobody fine-tuned is saved
+// exactly as before - no new key at all.
+export function fromFineWidgets(list) {
+  if (!Array.isArray(list)) return [];
+  const S = GRID_SUBDIV;
+  return list.map((w) => {
+    if (!w || typeof w !== "object" || !("type" in w)) return w;
+    const fx = _num(w.x), fy = _num(w.y), fw = _num(w.w), fh = _num(w.h);
+    if (fx === null || fy === null || fw === null || fh === null) return w;
+    const c = coarseRectOfFine({ x: fx, y: fy, w: fw, h: fh });
+    const aligned = c.x * S === fx && c.y * S === fy && c.w * S === fw && c.h * S === fh;
+    const cfg = w.config && typeof w.config === "object" ? w.config : null;
+    let config = cfg;
+    if (aligned) {
+      if (cfg && "grid_fine" in cfg) {
+        config = { ...cfg };
+        delete config.grid_fine;
+      }
+    } else {
+      config = { ...(cfg || {}), grid_fine: { x: fx, y: fy, w: fw, h: fh } };
+    }
+    const out = { ...w, x: c.x, y: c.y, w: c.w, h: c.h };
+    if (config !== cfg) out.config = config;
+    return out;
+  });
+}
+
+// Size in fine units of a type's default (WIDGET_TYPES sizes are saved cells).
+export function fineDefaultSize(type) {
+  const d = getWidgetMeta(type)?.defaultSize || { w: 10, h: 8 };
+  return { w: d.w * GRID_SUBDIV, h: d.h * GRID_SUBDIV };
+}
 
 // Normalize a series' axis to one of the FOUR canonical axes. Legacy configs
 // stored only "left"/"right"; the multi-axis UI stores left1/left2/right1/
@@ -34,6 +130,15 @@ function clamp(n, min, max) {
 }
 
 function canPlace(candidate, placed) {
+  return blockerOf(candidate, placed) === null;
+}
+
+// What stops a candidate from going where it is: false when it is outside the
+// grid, the first overlapping widget, or null when it fits. canPlace is
+// exactly "blockerOf is null"; the scan below also uses the blocker to skip
+// every column it still covers (same answer as stepping one column at a
+// time, without the cost a 4x finer grid would add).
+function blockerOf(candidate, placed) {
   const x1 = candidate.x;
   const y1 = candidate.y;
   const x2 = x1 + candidate.w - 1;
@@ -47,9 +152,9 @@ function canPlace(candidate, placed) {
     const px2 = px1 + p.w - 1;
     const py2 = py1 + p.h - 1;
     const overlap = !(x2 < px1 || x1 > px2 || y2 < py1 || y1 > py2);
-    if (overlap) return false;
+    if (overlap) return p;
   }
-  return true;
+  return null;
 }
 
 function placeAtOrNextFree(widget, preferred, placed) {
@@ -96,14 +201,21 @@ export function findFirstFreeSpot(widgetSize, placed, startY = 0, startX = 0) {
   // neighbours push DOWN, never jump upward) past the lowest placed widget —
   // the grid grows vertically, so there is always room further down.
   const lowest = placed.reduce((m, p) => Math.max(m, (p.y || 0) + (p.h || 1)), 0);
-  const scanMaxY = Math.min(DASHBOARD_GRID_VIRTUAL_ROWS - h, lowest + h + 4);
+  const scanMaxY = Math.min(DASHBOARD_GRID_VIRTUAL_ROWS - h, lowest + h + 4 * GRID_SUBDIV);
   // startX applies to the FIRST row only: "from this cell onward, in reading
   // order". Every caller but the drop passes 0 and scans whole rows as before.
   const firstY = Math.max(0, Math.floor(startY));
-  for (let y = firstY; y <= scanMaxY; y += 1) {
-    for (let x = (y === firstY ? Math.max(0, Math.floor(startX)) : 0); x <= DASHBOARD_GRID_COLS - w; x += 1) {
+  // After the first row, rows step a whole saved cell (GRID_SUBDIV fine
+  // rows): a widget the board has to move lands on a cell boundary, never a
+  // quarter of the way into one. Only the operator places things finer.
+  const nextRow = (y) => (Math.floor(y / GRID_SUBDIV) + 1) * GRID_SUBDIV;
+  for (let y = firstY; y <= scanMaxY; y = nextRow(y)) {
+    for (let x = (y === firstY ? Math.max(0, Math.floor(startX)) : 0); x <= DASHBOARD_GRID_COLS - w; ) {
       const candidate = { x, y, w, h };
-      if (canPlace(candidate, placed)) return candidate;
+      const blocker = blockerOf(candidate, placed);
+      if (blocker === null) return candidate;
+      // Every column up to the blocker's right edge overlaps it too.
+      x = blocker ? Math.max(x + 1, blocker.x + blocker.w) : x + 1;
     }
   }
   // Absolute fallback: directly BELOW everything at column 0. The old
@@ -115,7 +227,7 @@ export function findFirstFreeSpot(widgetSize, placed, startY = 0, startX = 0) {
 function migrateLegacyWidget(old, placed) {
   const legacyType = String(old?.chart_type || "line") === "bar" ? "bar_chart" : "line_chart";
   const meta = getWidgetMeta(legacyType);
-  const pos = findFirstFreeSpot(meta.defaultSize, placed);
+  const pos = findFirstFreeSpot(fineDefaultSize(legacyType), placed);
   return {
     id: String(old?.id || newWidgetId()),
     type: legacyType,
@@ -175,8 +287,8 @@ export function normalizeWidgets(rawWidgets) {
     }
     const type = WIDGET_TYPES.some((x) => x.key === raw.type) ? raw.type : "line_chart";
     const meta = getWidgetMeta(type);
-    const w = clamp(raw.w ?? meta.defaultSize.w, 1, DASHBOARD_GRID_COLS);
-    const h = clamp(raw.h ?? meta.defaultSize.h, 1, DASHBOARD_GRID_ROWS);
+    const w = clamp(raw.w ?? meta.defaultSize.w * GRID_SUBDIV, 1, DASHBOARD_GRID_COLS);
+    const h = clamp(raw.h ?? meta.defaultSize.h * GRID_SUBDIV, 1, DASHBOARD_GRID_ROWS);
     const x = clamp(raw.x ?? 0, 0, DASHBOARD_GRID_COLS - w);
     const y = clamp(raw.y ?? 0, 0, DASHBOARD_GRID_VIRTUAL_ROWS - h);
     const candidate = { x, y, w, h };

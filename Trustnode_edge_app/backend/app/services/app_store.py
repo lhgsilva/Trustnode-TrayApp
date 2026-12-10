@@ -9948,6 +9948,97 @@ class AppStore:
         out = self._filter_rows_by_edge(out, edge_filter)
         return out[:lim]
 
+    def _bucket_series_from_rollup(self, from_utc: str, to_utc: str, gateway: str, tag: str,
+                                   n: int, lim: int) -> "list[dict[str, Any]] | None":
+        """bucket_series_rows for a whole-minute bucket, read from historian_rollup.
+
+        2026-12-10, measured: dashboard charts with "aggregate every N s" group
+        RAW readings in SQL, so the cost grows with every reading in the window
+        - ~0.2 s per series per 6 h on a fast disk, and four such charts on the
+        dev edge took 4.5-6.4 s each. The minute rollup already holds n, sum,
+        min, max and last per minute, so a bucket that is a whole number of
+        minutes is EXACT from it: avg = sum / n over the bucket's minutes.
+        The partial minutes at the window's edges and anything newer than the
+        rollup has reached are read raw and merged in time order. Returns None
+        (= use the raw path) when the rollup does not cover the window's start.
+        """
+        from datetime import datetime as _dt, timezone as _tz
+        f_txt = self._normalize_utc_filter(from_utc)
+        t_txt = self._normalize_utc_filter(to_utc) if str(to_utc or "").strip() else ""
+        try:
+            f_epoch = int(_dt.strptime(f_txt[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz.utc).timestamp())
+            t_epoch = (int(_dt.strptime(t_txt[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz.utc).timestamp())
+                       if t_txt else None)
+        except Exception:
+            return None
+        first_min = ((f_epoch + 59) // 60) * 60                      # first whole minute inside the window
+        tenant_clause, tenant_params = self._tenant_filter_clause("tenant_id")
+        params: dict[str, Any] = {**tenant_params, "tag": str(tag).strip(), "lo": first_min * 1000}
+        gw_sql = ""
+        if str(gateway or "").strip():
+            gw_sql = " AND gateway_id = :gateway"
+            params["gateway"] = str(gateway).strip()
+        hi_sql = ""
+        if t_epoch is not None:
+            # whole minutes that END at or before the window's end
+            params["hi"] = ((t_epoch // 60) * 60 - 60) * 1000
+            hi_sql = " AND bucket_ms <= :hi"
+        try:
+            with self._connect_readonly() as conn:
+                rows = conn.execute(
+                    "SELECT gateway_id, tag_name, bucket_ms, n, sum_v, min_v, max_v, last_v, last_ms "
+                    f"FROM historian_rollup WHERE resolution_s = 60 AND {tenant_clause}{gw_sql} "
+                    f"AND tag_name = :tag AND bucket_ms >= :lo{hi_sql} ORDER BY bucket_ms",
+                    params).fetchall()
+        except Exception:
+            return None
+        if not rows or int(rows[0]["bucket_ms"]) > first_min * 1000:
+            return None                                              # the rollup does not start at the window
+        last_rolled = int(rows[-1]["bucket_ms"]) // 1000 + 60      # end of the last rolled-up minute
+        fmt = lambda e: _dt.fromtimestamp(e, _tz.utc).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+        head = self.bucket_series_rows(from_utc=f_txt, to_utc=fmt(first_min - 1), gateway=gateway, tag=tag,
+                                       bucket_seconds=n, limit=lim, _raw_only=True) if first_min > f_epoch else []
+        tail_from = fmt(last_rolled)
+        tail = self.bucket_series_rows(from_utc=tail_from, to_utc=t_txt, gateway=gateway, tag=tag,
+                                       bucket_seconds=n, limit=lim, _raw_only=True)             if (t_epoch is None or last_rolled <= t_epoch) else []
+        # Combine in time order: head (earliest) < rollup < tail (latest).
+        acc: dict[tuple, dict[str, Any]] = {}
+        order: list[tuple] = []
+
+        def add(key, cnt, ssum, mn, mx, last):
+            if not cnt:
+                return
+            a = acc.get(key)
+            if a is None:
+                acc[key] = a = {"n": 0, "sum": 0.0, "min": None, "max": None, "last": None}
+                order.append(key)
+            a["n"] += cnt
+            a["sum"] += float(ssum or 0.0)
+            a["min"] = mn if a["min"] is None or (mn is not None and mn < a["min"]) else a["min"]
+            a["max"] = mx if a["max"] is None or (mx is not None and mx > a["max"]) else a["max"]
+            if last is not None:
+                a["last"] = last                                     # later portions overwrite
+        for r in head:
+            add((r["ts"], r["gateway_id"], r["tag_name"]), int(r["sample_count"] or 0), r["value_sum"],
+                r["value_min"], r["value_max"], r["value_last"])
+        for r in rows:
+            b = (int(r["bucket_ms"]) // 1000 // n) * n
+            add((fmt(b), r["gateway_id"] or "", r["tag_name"] or ""), int(r["n"] or 0), r["sum_v"],
+                r["min_v"], r["max_v"], r["last_v"])
+        for r in tail:
+            add((r["ts"], r["gateway_id"], r["tag_name"]), int(r["sample_count"] or 0), r["value_sum"],
+                r["value_min"], r["value_max"], r["value_last"])
+        out: list[dict[str, Any]] = []
+        for key in sorted(order):
+            a = acc[key]
+            out.append({
+                "ts": key[0], "gateway_id": key[1] or "", "tag": key[2] or "", "tag_name": key[2] or "",
+                "source": "bucket_%ds" % n, "value": a["sum"] / a["n"], "value_min": a["min"],
+                "value_max": a["max"], "value_last": a["last"], "value_sum": a["sum"],
+                "sample_count": a["n"], "quality": 192, "quality_label": "GOOD",
+            })
+        return out[:lim]
+
     def bucket_series_rows(
         self,
         from_utc: str = "",
@@ -9957,6 +10048,7 @@ class AppStore:
         bucket_seconds: int = 60,
         limit: int = 100000,
         data_filter: Any = None,
+        _raw_only: bool = False,
     ) -> list[dict[str, Any]]:
         """One row per N-second bucket per tag: avg, min, max, last, sum, count.
 
@@ -9974,6 +10066,12 @@ class AppStore:
         """
         n = max(1, int(bucket_seconds or 60))
         lim = max(1, min(int(limit or 100000), 200000))
+        # 2026-12-10: whole-minute buckets come from the minute rollup, exact.
+        if (not _raw_only and n % 60 == 0 and str(tag or "").strip() and data_filter in (None, "", {})
+                and str(from_utc or "").strip()):
+            via_rollup = self._bucket_series_from_rollup(from_utc, to_utc, gateway, tag, n, lim)
+            if via_rollup is not None:
+                return via_rollup
         tenant_clause, tenant_params = self._tenant_filter_clause("tenant_id")
         norm = "replace(substr(ts_utc, 1, 19), 'T', ' ')"
         epoch = f"CAST(strftime('%s', {norm}) AS INTEGER)"

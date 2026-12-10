@@ -2124,6 +2124,33 @@ def _interpolate(coords: list[tuple[float, float]], mode: str) -> list[tuple[flo
 _DRAW_POINT_CAP = 1500
 
 
+def _collection_holes(points: list) -> list:
+    """[(start, end), ...] epochs where the READINGS AS FETCHED have a hole:
+    consecutive numeric readings further apart than max(10 s, 3x the usual
+    spacing).
+
+    2026-12-10, reported at a customer: "gaps on the line charts when
+    reporting the trends". The line broke where two DRAWN points were more
+    than 3x the usual drawn spacing apart - measured after thinning, which
+    keeps each slice's low and high, so the drawn spacing is irregular by
+    design and the line broke with no reading missing. Holes are now taken
+    from the readings before any thinning, and a single late cycle (seconds)
+    is never a hole."""
+    eps = []
+    for p in points or []:
+        v = p[1] if len(p) > 1 else None
+        if v is None or not isinstance(v, (int, float)) or not math.isfinite(v):
+            continue
+        e = _ts_epoch(p[0])
+        if e is not None:
+            eps.append(e)
+    d = sorted(b - a for a, b in zip(eps, eps[1:]) if b > a)
+    if not d:
+        return []
+    limit = max(10.0, 3.0 * d[len(d) // 2])
+    return [(a, b) for a, b in zip(eps, eps[1:]) if b - a > limit]
+
+
 def _thin_keep_peaks(points: list, cap: Any) -> list:
     """At most about `cap` points across the whole list, keeping in each group
     the LOWEST and the HIGHEST reading in time order (and the first and last
@@ -2296,6 +2323,12 @@ def _section_chart(section: dict[str, Any], styles, story: list) -> None:
     _fetch_section.pop("readings_count", None)
     _fetch_section["_fetch_mode"] = "window_peaks"
     series_meta, aligned = _fetch_multi_series(_fetch_section, default_limit=5000)
+    # 2026-12-10, requested: "we should not have gaps when reporting the
+    # trends". A report line is continuous unless the section asks to break it
+    # where collection stopped (show_gaps); those holes are decided on the
+    # readings BEFORE thinning, so thinning can never invent one.
+    _holes_by_series = ([_collection_holes(pts) for pts in aligned]
+                        if section.get("show_gaps") is True else [[] for _ in aligned])
     # "Max samples" thins what is DRAWN, keeping every low and high (2026-11-17).
     aligned = [_thin_keep_peaks(pts, _cap) for pts in aligned]
     # 2026-11-02: a chart is ~450 pt wide, so beyond ~3 points per printer
@@ -2701,7 +2734,7 @@ def _section_chart(section: dict[str, Any], styles, story: list) -> None:
             norm_interpolation(section.get("interpolation")))
         coords = []
         runs: list[list[tuple[float, float]]] = [[]]
-        gap_s = _gap_limit(idx) if _time_axis else float("inf")
+        _holes = _holes_by_series[idx] if (_time_axis and idx < len(_holes_by_series)) else []
         prev_e = None
         # Iterate over 3-tuples (ts, value, value_text); the chart ignores
         # value_text and skips rows where the numeric value is missing.
@@ -2710,8 +2743,9 @@ def _section_chart(section: dict[str, Any], styles, story: list) -> None:
             if v is None or not math.isfinite(v):
                 continue
             e = _eps_by_series[idx][i] if idx < len(_eps_by_series) else None
-            if _time_axis and e is not None and prev_e is not None and (e - prev_e) > gap_s and runs[-1]:
-                runs.append([])            # a collection hole: the line breaks here
+            if (_holes and e is not None and prev_e is not None and runs[-1]
+                    and any(prev_e <= ha and hb <= e for ha, hb in _holes)):
+                runs.append([])            # a real collection hole lies between: the line breaks here
             if e is not None:
                 prev_e = e
             c = (_x(i, idx), _y(v, axis))

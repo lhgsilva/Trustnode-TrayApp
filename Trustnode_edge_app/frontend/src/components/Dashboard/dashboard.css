@@ -73,6 +73,20 @@
 .dashboard-designer-tools .dashboard-active-profile-chip {
   padding: 0 10px;
 }
+/* 2026-12-10: the collection status, moved here from the floating footer
+   pill on this page. A readout, not a button; colours match the footer pill. */
+.dashboard-designer-tools .dashboard-collection-pill {
+  cursor: default;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  border-radius: 999px;
+  color: #ffffff;
+}
+.dashboard-collection-pill.running { background: #16a34a; border-color: #15803d; }
+.dashboard-collection-pill.stopped { background: #dc2626; border-color: #b91c1c; }
+.dashboard-collection-pill.paused { background: #d97706; border-color: #b45309; }
+.dashboard-collection-pill.checking { background: #475569; border-color: #334155; }
 /* The meta readouts are text, not controls: align them to the same centre
    line rather than stretching them to 32 px. */
 .dashboard-designer-tools .dashboard-grid-meta {
@@ -134,6 +148,25 @@
   min-height: 0;
   height: auto;
   overflow: hidden;
+}
+/* 2026-12-10: the canvas is a grid 4x finer than the saved 40 x 40 cell
+   (DASHBOARD_GRID_SUBDIV). An 8 px gap between 160 tracks would eat the whole
+   canvas (159 x 8 px), so the tracks have NO gap and each card keeps 4 px of
+   margin on every side; the grid is pulled out by the same 4 px. The result
+   is the old geometry to the pixel: pitch (W + 8) / 40 per saved cell, card
+   width n x pitch - 8, 8 px between neighbours, flush with the canvas edges. */
+.dashboard-virtual-grid {
+  gap: 0;
+  margin: -4px;
+  width: calc(100% + 8px);
+}
+.dashboard-virtual-grid > * {
+  margin: 4px;
+  min-width: 0;
+  min-height: 0;
+}
+.dashboard-virtual-grid > .dashboard-widget-empty-shell {
+  grid-row: 1 / span 8;
 }
 .dashboard-designer {
   flex: 1 1 auto;
@@ -731,6 +764,23 @@
   height: 1px;
   flex: 1;
   background: var(--line);
+}
+/* 2026-12-10: vertical divider (config divider_orientation = "vertical"). */
+.dashboard-divider-block.is-vertical {
+  flex-direction: column;
+  justify-content: center;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+}
+.dashboard-divider-block.is-vertical::before,
+.dashboard-divider-block.is-vertical::after {
+  width: 1px;
+  height: auto;
+  min-height: 0;
+}
+.dashboard-divider-block.is-vertical > span:empty {
+  display: none;
 }
 
 .dashboard-table-mini-wrap {

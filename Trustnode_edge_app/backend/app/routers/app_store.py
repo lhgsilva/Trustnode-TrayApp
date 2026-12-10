@@ -1175,11 +1175,12 @@ def get_historian_range(
     edge_id: str = "",
     prefer_cloud: str = "",
     data_filter: str = "",
+    changes_only: str = "",
 ) -> dict:
     prefer_cloud_reads = _resolve_prefer_cloud_reads(request, prefer_cloud=prefer_cloud)
     safe_limit = max(50, min(int(limit or 5000), 10000 if prefer_cloud_reads else 50000))
     safe_offset = max(0, int(offset or 0))
-    return {
+    out = {
         "ok": True,
         "tenant_id": get_current_tenant(),
         "rows": app_store.get_historian_rows_range(
@@ -1195,6 +1196,41 @@ def get_historian_range(
             data_filter=data_filter,
         ),
     }
+    if str(changes_only or "").strip().lower() in ("1", "true", "yes"):
+        out["rows"] = _historian_changes_only(out["rows"])
+        out["changes_only"] = True
+    return out
+
+
+# 2026-12-10, measured on a customer-shaped store: a trigger chart found its
+# run by reading the newest 5 000 raw readings of the trigger tag (1.66 MB of
+# JSON per chart, per profile switch) to see where the value changed. The
+# window only ever moves where the value changes, so the same rows minus the
+# repeats give the chart the SAME edges: each series' first row, every row
+# whose value or text differs from the one before it, and its newest row
+# (the chart's "seen" marker). Order and fields are unchanged.
+# scripts/test_trigger_changes_only.py.
+def _historian_changes_only(rows: Any) -> list:
+    if not isinstance(rows, list) or len(rows) < 3:
+        return rows if isinstance(rows, list) else []
+
+    def _ts(r: Any) -> str:
+        return str((r.get("ts") or r.get("ts_utc") or "") if isinstance(r, dict) else "")
+
+    order = sorted(range(len(rows)), key=lambda i: _ts(rows[i]))
+    keep: set = set()
+    last_of: Dict[Any, int] = {}
+    prev_val: Dict[Any, Any] = {}
+    for i in order:
+        r = rows[i] if isinstance(rows[i], dict) else {}
+        key = (str(r.get("gateway_id") or ""), str(r.get("tag") or r.get("tag_name") or ""))
+        val = (r.get("value"), r.get("value_text"))
+        if key not in prev_val or prev_val[key] != val:
+            keep.add(i)
+        prev_val[key] = val
+        last_of[key] = i
+    keep.update(last_of.values())
+    return [rows[i] for i in sorted(keep)]
 
 
 @router.get("/historian/trigger-window", dependencies=[_Depends_rs(_historian_read_slot)])

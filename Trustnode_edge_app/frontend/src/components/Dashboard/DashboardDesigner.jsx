@@ -19,17 +19,24 @@ import { axisBoundSource, AXIS_TAG_AGGS } from "./axisBounds.js";
  * rung here, NOT another bare number.
  */
 const MODAL_Z = { base: 205, nested: 210, deep: 215 };
-import { DashboardWidgetCard } from "./DashboardWidgets";
+import { DashboardWidgetCard, DashboardWidgetHeaderTitle, widgetTitleHidden } from "./DashboardWidgets";
 import {
-  DASHBOARD_GRID_COLS,
-  DASHBOARD_GRID_ROWS,
   WIDGET_TYPES,
   getWidgetMeta,
   newWidgetId,
 } from "./widgetRegistry";
 import { clampCarouselSeconds, compactWidgets, DASHBOARD_CAROUSEL_MAX_S, DASHBOARD_CAROUSEL_MIN_S, findFirstFreeSpot, normalizeWidgets, packWidgetsReadingOrder, previewDropRect, reflowWidgetsForMove, reflowWidgetsForMoveToPoint, reflowWidgetsForResize } from "./layoutUtils";
 import { formatSeriesValue, formatWidgetValue } from "./dashboardAnalytics";
-import { DASHBOARD_GRID_VIRTUAL_ROWS } from "./widgetRegistry";
+// 2026-12-10: the canvas works on the FINE grid (layoutUtils.js); the saved
+// layout keeps the 40 x 40 cell. These names are the fine grid from here on.
+import {
+  LAYOUT_GRID_COLS as DASHBOARD_GRID_COLS,
+  LAYOUT_GRID_ROWS as DASHBOARD_GRID_ROWS,
+  LAYOUT_GRID_VIRTUAL_ROWS as DASHBOARD_GRID_VIRTUAL_ROWS,
+  LAYOUT_GRID_SUBDIV,
+  toFineWidgets,
+  fromFineWidgets,
+} from "./layoutUtils";
 import { materializePowerDashboardPayload } from "./powerDashboardTemplate";
 import { filterRowsByRange, getLatestTagRow, toTsMs } from "./dashboardAnalytics";
 import { classifyTag, checkTagForWidget, widgetIsNumericOnly, TAG_KIND } from "./tagTypes";
@@ -903,6 +910,92 @@ function TableAdvancedColumns({ form, setForm, selectedGatewayTags, formatTagFor
   );
 }
 
+// 2026-12-10: the types whose title bar carries a live value and a tag name
+// (the same list widgetHeaderParts uses below). Every other type has a title
+// only, so the editor offers only the "Widget title" tick for it.
+const HEADER_VALUE_TAG_TYPES = ["line_chart", "line_area_chart", "bar_chart", "stacked_trend", "pie_chart", "meter_chart", "text_kpi", "value_kpi"];
+// Types that draw a value / text in their body the operator can style.
+const VALUE_STYLE_TYPES = ["text_kpi", "value_kpi", "fixed_text", "divider", "meter_chart"];
+
+// Size / weight / italic / colour for the widget title ("title_*") or the
+// displayed value ("value_*"). Every control starts blank = today's look, and
+// clearing one REMOVES its key, so an untouched widget saves no new key.
+function TextStyleControls({ form, setForm, prefix, withColor = true }) {
+  const cfg = form?.config || {};
+  const k = (name) => `${prefix}_${name}`;
+  const set = (patch) => setForm((p) => ({ ...p, config: { ...(p.config || {}), ...patch } }));
+  const clear = (key) => setForm((p) => {
+    const c = { ...(p.config || {}) };
+    delete c[key];
+    return { ...p, config: c };
+  });
+  const sizeKey = k("font_px");
+  const boldKey = k("bold");
+  const italicKey = k("italic");
+  const colorKey = k("color");
+  const maxPx = prefix === "title" ? 96 : 400;
+  const bold = cfg[boldKey];
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(90px, 1fr))", gap: 8, alignItems: "end" }}>
+      <label className="dashboard-query-field">
+        <span>Size (px)</span>
+        <input
+          type="number"
+          min="6"
+          max={maxPx}
+          step="1"
+          placeholder="Auto"
+          value={cfg[sizeKey] ?? ""}
+          onChange={(e) => (e.target.value === "" ? clear(sizeKey) : set({ [sizeKey]: e.target.value }))}
+          onBlur={(e) => {
+            const n = Number(e.target.value);
+            if (e.target.value === "" || !Number.isFinite(n) || n <= 0) clear(sizeKey);
+            else set({ [sizeKey]: Math.max(6, Math.min(maxPx, Math.round(n))) });
+          }}
+        />
+      </label>
+      <label className="dashboard-query-field">
+        <span>Weight</span>
+        <select
+          value={bold === true ? "bold" : (bold === false ? "normal" : "")}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (!v) clear(boldKey);
+            else set({ [boldKey]: v === "bold" });
+          }}
+        >
+          <option value="">Default</option>
+          <option value="bold">Bold</option>
+          <option value="normal">Normal</option>
+        </select>
+      </label>
+      <label className="dashboard-query-field">
+        <span>Italic</span>
+        <input
+          type="checkbox"
+          checked={cfg[italicKey] === true}
+          onChange={(e) => (e.target.checked ? set({ [italicKey]: true }) : clear(italicKey))}
+        />
+      </label>
+      {withColor ? (
+        <label className="dashboard-query-field">
+          <span>Colour</span>
+          <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <input
+              type="color"
+              value={String(cfg[colorKey] || "#14a89a")}
+              onChange={(e) => set({ [colorKey]: e.target.value })}
+            />
+            {cfg[colorKey]
+              ? <button type="button" className="btn btn-secondary btn-sm" onClick={() => clear(colorKey)}>Default</button>
+              : <span className="muted" style={{ fontSize: 11 }}>Default</span>}
+          </span>
+        </label>
+      ) : null}
+    </div>
+  );
+}
+
 function buildDefaultForm(type = "line_chart") {
   const meta = getWidgetMeta(type);
   return {
@@ -980,8 +1073,8 @@ export function DashboardDesigner({
   // Defaults keep every existing caller working unchanged.
   serverProfiles = [],
   onProfilesChange = null,
-  widgets,
-  setWidgets,
+  widgets: savedWidgets,
+  setWidgets: setSavedWidgets,
   dashboardMode = "kpi",
   dashboardPerRow = 2,
   dashboardTagColors = {},
@@ -1009,7 +1102,27 @@ export function DashboardDesigner({
   // picker. Defaults to "always true" when not provided (existing
   // dashboards keep working in non-edge contexts like cloud preview).
   isLicenseModuleEnabled = null,
+  // 2026-12-10: the collection status the app footer shows elsewhere
+  // ({ ready, paused, reason, running }). On this page the footer is hidden
+  // (it covered widgets) and the same status sits in the toolbar. null = none.
+  collectionStatus = null,
 }) {
+  // ---- fine grid boundary (2026-12-10) ----------------------------------
+  // Everything below works in FINE grid units (layoutUtils.js). The saved
+  // list - what the app stores and every other surface reads - keeps whole
+  // 40 x 40 cells, with a fine-tuned position in config.grid_fine. Converted
+  // here, once each way, so no layout code below had to change its units.
+  const widgets = useMemo(() => toFineWidgets(savedWidgets), [savedWidgets]);
+  const setWidgets = useCallback((next) => {
+    setSavedWidgets((prev) => {
+      if (typeof next !== "function") return fromFineWidgets(next);
+      const fine = toFineWidgets(prev);
+      const out = next(fine);
+      // An updater that hands its input back unchanged changed nothing: keep
+      // the saved array itself so React bails out exactly as it did before.
+      return out === fine ? prev : fromFineWidgets(out);
+    });
+  }, [setSavedWidgets]);
   const [modalOpen, setModalOpen] = useState(false);
   const [tab, setTab] = useState("type");
   // Which picker categories the operator has toggled. Absent = use the
@@ -1116,16 +1229,17 @@ export function DashboardDesigner({
   const captureCurrentProfilePayload = useCallback((name) => ({
     name: String(name || "").trim(),
     saved_utc: new Date().toISOString(),
-    widgets: Array.isArray(widgets) ? widgets : [],
+    // The SAVED list (whole cells + grid_fine), never the fine view.
+    widgets: Array.isArray(savedWidgets) ? savedWidgets : [],
     mode: dashboardMode,
     per_row: dashboardPerRow,
     tag_colors: dashboardTagColors || {},
-  }), [widgets, dashboardMode, dashboardPerRow, dashboardTagColors]);
+  }), [savedWidgets, dashboardMode, dashboardPerRow, dashboardTagColors]);
 
   const applyProfilePayload = useCallback((payload) => {
     if (!payload || typeof payload !== "object") return;
     if (Array.isArray(payload.widgets)) {
-      setWidgets(compactWidgets(normalizeWidgets(payload.widgets)));
+      setWidgets(compactWidgets(normalizeWidgets(toFineWidgets(payload.widgets))));
     }
     if (typeof payload.mode === "string" && setDashboardMode) setDashboardMode(payload.mode);
     if (Number.isFinite(Number(payload.per_row)) && setDashboardPerRow) {
@@ -1417,6 +1531,16 @@ export function DashboardDesigner({
   const liveApplyDebounceRef = useRef(null);
 
   const normalizedWidgets = useMemo(() => normalizeWidgets(widgets), [widgets]);
+  // The widget CARDS keep seeing saved-cell sizes (a KPI's text scales with
+  // w x h), so a card renders exactly as it did before the finer grid.
+  const cardWidgetById = useMemo(() => {
+    const S = LAYOUT_GRID_SUBDIV;
+    const out = new Map();
+    for (const w of normalizedWidgets) {
+      out.set(w.id, { ...w, x: w.x / S, y: w.y / S, w: w.w / S, h: w.h / S });
+    }
+    return out;
+  }, [normalizedWidgets]);
   const tagRowsByGateway = useMemo(() => {
     const out = {};
     for (const row of Array.isArray(tagRows) ? tagRows : []) {
@@ -1781,10 +1905,12 @@ export function DashboardDesigner({
       type: widget.type,
       title: widget.title || meta.label,
       color: widget.color || "#14a89a",
-      w: widget.w,
-      h: widget.h,
-      x: widget.x,
-      y: widget.y,
+      // The form holds SAVED-cell units, like every default and import that
+      // fills it; the canvas widget is in fine units (2026-12-10).
+      w: widget.w / LAYOUT_GRID_SUBDIV,
+      h: widget.h / LAYOUT_GRID_SUBDIV,
+      x: widget.x / LAYOUT_GRID_SUBDIV,
+      y: widget.y / LAYOUT_GRID_SUBDIV,
       config: {
         // Spread the existing widget config first so EVERY field the
         // operator ever saved (Y axis manual mode + min/max + tick
@@ -1904,7 +2030,7 @@ export function DashboardDesigner({
   // exported widget can be imported on another edge or pasted into a
   // git-tracked dashboard profile.
   const exportWidget = (id) => {
-    const target = normalizeWidgets(widgets).find((w) => String(w.id) === String(id));
+    const target = fromFineWidgets(normalizeWidgets(widgets)).find((w) => String(w.id) === String(id));
     if (!target) return;
     const payload = {
       schema: "trustnode.dashboard.widget/1",
@@ -2065,6 +2191,11 @@ export function DashboardDesigner({
               config: {
                 ...(w?.config || {}),
                 ...(form?.config || {}),
+                // Once the operator changes a title-bar tick, the preview reads
+                // the ticks the way the save will (2026-12-10). Merely opening
+                // the editor (this runs on open too) changes nothing.
+                ...(JSON.stringify(form?.config?.header_parts ?? null) !== JSON.stringify(w?.config?.header_parts ?? null)
+                  ? { header_rules: 2 } : {}),
               },
             }
           : w
@@ -2161,10 +2292,11 @@ export function DashboardDesigner({
       type: form.type,
       title: String(form.title || meta.label).trim() || meta.label,
       color: String(form.color || "#14a89a"),
-      w: clamp(form.w ?? meta.defaultSize.w, 1, DASHBOARD_GRID_COLS),
-      h: clamp(form.h ?? meta.defaultSize.h, 1, DASHBOARD_GRID_ROWS),
-      x: Number.isFinite(Number(form.x)) ? clamp(form.x, 0, DASHBOARD_GRID_COLS - 1) : null,
-      y: Number.isFinite(Number(form.y)) ? clamp(form.y, 0, DASHBOARD_GRID_VIRTUAL_ROWS - 1) : null,
+      // form.* are saved cells; the canvas list is fine units.
+      w: clamp(Math.round(Number(form.w ?? meta.defaultSize.w) * LAYOUT_GRID_SUBDIV), 1, DASHBOARD_GRID_COLS),
+      h: clamp(Math.round(Number(form.h ?? meta.defaultSize.h) * LAYOUT_GRID_SUBDIV), 1, DASHBOARD_GRID_ROWS),
+      x: Number.isFinite(Number(form.x)) ? clamp(Math.round(Number(form.x) * LAYOUT_GRID_SUBDIV), 0, DASHBOARD_GRID_COLS - 1) : null,
+      y: Number.isFinite(Number(form.y)) ? clamp(Math.round(Number(form.y) * LAYOUT_GRID_SUBDIV), 0, DASHBOARD_GRID_VIRTUAL_ROWS - 1) : null,
       config: {
         // Spread the form's full config first so ANY field the operator
         // touched (Y axis mode/min/max/tick_step, right-axis variants,
@@ -2177,6 +2309,11 @@ export function DashboardDesigner({
         // overrides below still sanitize the known fields (defaults,
         // clamping, enum coercion).
         ...form?.config,
+        // 2026-12-10: saved by this editor, so the title-bar ticks mean what
+        // they show - none ticked is none shown, "Widget title" applies to
+        // every type (DashboardWidgets.jsx widgetHeaderPartsEnabled). A widget
+        // saved before keeps the old reading until it is next saved here.
+        header_rules: 2,
         gateway_id: String(form?.config?.gateway_id || ""),
         tag_name: String(form?.config?.tag_name || ""),
         readings_count: clamp(form?.config?.readings_count ?? 120, 5, 5000),
@@ -2462,7 +2599,10 @@ export function DashboardDesigner({
     const el = gridRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
-    const gap = 8;
+    // 2026-12-10: the fine canvas has NO grid gap (the 8 px between cards is
+    // each card's own 4 px margin, dashboard.css), so a row pitch is just
+    // height / rows.
+    const gap = 0;
     const rows = Math.max(1, gridRowsNeeded);
     const rowPitch = (el.scrollHeight + gap) / rows; // cell + gap
     const cellW = rect.width / DASHBOARD_GRID_COLS;
@@ -2509,8 +2649,9 @@ export function DashboardDesigner({
       const dy = ev.clientY - startY;
       const dw = Math.round(dx / Math.max(1, cellW));
       const dh = Math.round(dy / Math.max(1, cellH));
-      const nextW = clamp(startW + dw, 1, DASHBOARD_GRID_COLS);
-      const nextH = clamp(startH + dh, 1, DASHBOARD_GRID_ROWS);
+      // Never smaller than one saved cell: a 1-fine-column card is a sliver.
+      const nextW = clamp(startW + dw, LAYOUT_GRID_SUBDIV, DASHBOARD_GRID_COLS);
+      const nextH = clamp(startH + dh, LAYOUT_GRID_SUBDIV, DASHBOARD_GRID_ROWS);
       // Anchored push-down resize — NO compaction pass here (compaction's
       // top-down scan is what made widgets crawl upward mid-drag).
       setWidgets((prev) => reflowWidgetsForResize(normalizeWidgets(prev), widget.id, nextW, nextH));
@@ -2593,7 +2734,7 @@ export function DashboardDesigner({
       version: 1,
       exported_at: new Date().toISOString(),
       dashboard_configurations: {
-        widgets: normalizeWidgets(widgets),
+        widgets: fromFineWidgets(normalizeWidgets(widgets)),
         mode: String(dashboardMode || "kpi"),
         per_row: Number(dashboardPerRow || 2),
         tag_colors: dashboardTagColors && typeof dashboardTagColors === "object" ? dashboardTagColors : {},
@@ -2655,7 +2796,7 @@ export function DashboardDesigner({
 
   const confirmLoadDashboardConfig = () => {
     if (!pendingImportWidgets) return;
-    setWidgets(compactWidgets(normalizeWidgets(pendingImportWidgets)));
+    setWidgets(compactWidgets(normalizeWidgets(toFineWidgets(pendingImportWidgets))));
     setPendingImportWidgets(null);
     setPendingImportName("");
     setConfigModalOpen(false);
@@ -2723,6 +2864,24 @@ export function DashboardDesigner({
               Historical
             </button>
           </div>
+          {/* 2026-12-10: the footer's status pill covered widgets on this
+              page, so the app hides it here and the same status sits in the
+              toolbar - same words, same colours, the toolbar's 32 px. */}
+          {collectionStatus && typeof collectionStatus === "object" ? (() => {
+            const paused = collectionStatus.paused || null;
+            const tone = !collectionStatus.ready ? "checking"
+              : (paused ? "paused" : (collectionStatus.running ? "running" : "stopped"));
+            const label = !collectionStatus.ready ? "Checking…"
+              : (paused ? "Collection Paused" : (collectionStatus.running ? "Running" : "Stopped"));
+            const title = paused
+              ? (paused.reason || "A collection trigger condition is not met, so nothing is being written.")
+              : `Collection: ${label}`;
+            return (
+              <span className={`dashboard-pill dashboard-collection-pill ${tone}`} title={title} role="status">
+                {label}
+              </span>
+            );
+          })() : null}
           {dashboardTimeMode === "historical" ? (
             <div className="dashboard-range-controls">
               <button
@@ -2792,10 +2951,15 @@ export function DashboardDesigner({
             }}
           />
         ) : null}
-        {normalizedWidgets.map((widget) => (
+        {normalizedWidgets.map((widget) => {
+          // 2026-12-10: a Fixed Text widget can drop its card entirely (no
+          // border, background or title bar) - text_hide_card, default off.
+          const bareText = String(widget?.type || "") === "fixed_text" && widget?.config?.text_hide_card === true;
+          const headerHidden = Boolean(widget?.config?.hide_widget_header) || bareText;
+          return (
           <article
             key={widget.id}
-            className={`card dashboard-widget-shell ${draggingId === widget.id ? "is-dragging" : ""} ${Boolean(widget?.config?.hide_widget_header) ? "is-headerless" : ""}`}
+            className={`card dashboard-widget-shell ${draggingId === widget.id ? "is-dragging" : ""} ${headerHidden ? "is-headerless" : ""}${bareText ? " is-bare" : ""}${widgetTitleHidden(widget?.config) ? " is-title-hidden" : ""}`}
             style={{
               gridColumn: `${widget.x + 1} / span ${widget.w}`,
               gridRow: `${widget.y + 1} / span ${widget.h}`,
@@ -2815,63 +2979,11 @@ export function DashboardDesigner({
                 stays in the bottom-right corner. Previous version gated
                 the hide on !canEdit which meant admins NEVER saw the
                 effect; the operator request was the opposite. */}
-            <div className="dashboard-widget-head" style={Boolean(widget?.config?.hide_widget_header) ? { display: "none" } : undefined}>
+            <div className="dashboard-widget-head" style={headerHidden ? { display: "none" } : undefined}>
               <strong>
-                {(() => {
-                  const parts = widgetHeaderParts(widget);
-                  if (!parts) {
-                    // Operator 2026-06-16: non-chart widgets (KPIs,
-                    // text, table, image, …) should honour the
-                    // operator-edited title. Falling back to the
-                    // widget-type label ("Value KPI (Tag)") ignored
-                    // the title field entirely.
-                    return String(widget?.title || getWidgetMeta(widget.type)?.label || widget.type);
-                  }
-                  // Operator 2026-06-16: which header pieces show is
-                  // configurable per widget. cfg.header_parts is an
-                  // array of: "value" | "tag" | "title" (the
-                  // operator-edited widget title). Empty/missing →
-                  // legacy default of all three.
-                  const cfgParts = widget?.config?.header_parts;
-                  const enabled = Array.isArray(cfgParts) && cfgParts.length
-                    ? new Set(cfgParts.map((s) => String(s).toLowerCase()))
-                    : new Set(["value", "tag", "title"]);
-                  const showValue = enabled.has("value");
-                  const showTag = enabled.has("tag");
-                  const showTitle = enabled.has("title");
-                  const joiner = (key) => <span className="dashboard-widget-head-sep">|</span>;
-                  const items = Array.isArray(parts.seriesItems) ? parts.seriesItems : [];
-                  if (items.length >= 1) {
-                    // Multi-series widget: render one "value | tag" pair
-                    // per visible series so the operator can read every
-                    // current value without opening the chart legend.
-                    return (
-                      <span className="dashboard-widget-head-text">
-                        {items.map((it, idx) => {
-                          const pieces = [];
-                          if (idx > 0) pieces.push(<span key={`sep-${idx}`} className="dashboard-widget-head-sep">·</span>);
-                          if (showValue) pieces.push(<span key={`v-${idx}`} className="dashboard-widget-head-value" style={{ color: it.color, ...(it.textScale && it.textScale !== 1 ? { fontSize: `${it.textScale}em` } : {}) }}>{it.value}</span>);
-                          if (showValue && showTag) pieces.push(<span key={`vt-${idx}`} className="dashboard-widget-head-sep">|</span>);
-                          if (showTag) pieces.push(<span key={`t-${idx}`}>{it.tag}</span>);
-                          return <React.Fragment key={`hd-${idx}`}>{pieces}</React.Fragment>;
-                        })}
-                        {showTitle && (showValue || showTag) ? joiner("title") : null}
-                        {showTitle ? <span style={(() => { const s = Number(widget?.config?.font_title_scale); return Number.isFinite(s) && s > 0 && s !== 1 ? { fontSize: `${Math.max(0.3, Math.min(4, s))}em` } : undefined; })()}>{parts.typeLabel}</span> : null}
-                      </span>
-                    );
-                  }
-                  const segments = [];
-                  if (showValue) segments.push(
-                    <span key="v" className="dashboard-widget-head-value" style={{ color: String(widget?.color || "#14a89a") }}>{parts.latestValue}</span>
-                  );
-                  if (showTag) segments.push(<span key="t">{parts.plcTag}</span>);
-                  if (showTitle) segments.push(<span key="ti">{parts.typeLabel}</span>);
-                  return (
-                    <span className="dashboard-widget-head-text">
-                      {segments.flatMap((node, i) => i === 0 ? [node] : [<span key={`sep-${i}`} className="dashboard-widget-head-sep">|</span>, node])}
-                    </span>
-                  );
-                })()}
+                {/* The title text: DashboardWidgets.jsx, so it is testable.
+                    Same output as the inline version it replaced. */}
+                <DashboardWidgetHeaderTitle widget={widget} parts={widgetHeaderParts(widget)} />
               </strong>
               <div className="dashboard-widget-head-actions">
                 {canEdit ? (
@@ -2990,7 +3102,7 @@ export function DashboardDesigner({
                 title bar" had no way to reach Edit / Delete / Drag
                 anymore. The overlay sits in the top-right corner, fades
                 in on hover, and re-exposes the same three controls. */}
-            {Boolean(widget?.config?.hide_widget_header) && canEdit ? (
+            {headerHidden && canEdit ? (
               <div className="dashboard-widget-headerless-actions">
                 <button
                   type="button"
@@ -3028,7 +3140,7 @@ export function DashboardDesigner({
             ) : null}
             <DashboardWidgetCard
               triggerRules={triggerRules}
-              widget={widget}
+              widget={cardWidgetById.get(widget.id) || widget}
               dataLogView={dashboardRows}
               tagRows={tagRows}
               tagRowsByGateway={dashboardTagRowsByGateway}
@@ -3054,7 +3166,8 @@ export function DashboardDesigner({
               />
             ) : null}
           </article>
-        ))}
+          );
+        })}
         {!normalizedWidgets.length ? (
           <article className="card dashboard-widget-empty-shell">
             <p>No widgets yet. Click <strong>Add Widget</strong> to build your live dashboard.</p>
@@ -3272,13 +3385,59 @@ export function DashboardDesigner({
                       );
                       return (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                          {cell("value", "Live value")}
-                          {cell("tag", "Tag name")}
+                          {/* 2026-12-10: only the types whose title bar carries
+                              a live value and tag offer those two ticks - on
+                              the others they did nothing. "Widget title"
+                              applies to every type. */}
+                          {HEADER_VALUE_TAG_TYPES.includes(form.type) ? cell("value", "Live value") : null}
+                          {HEADER_VALUE_TAG_TYPES.includes(form.type) ? cell("tag", "Tag name") : null}
                           {cell("title", "Widget title")}
                         </div>
                       );
                     })()}
                   </fieldset>
+                ) : null}
+
+                {/* 2026-12-10 (owner): title styling for EVERY widget type.
+                    Blank / Default = exactly today's look. */}
+                <fieldset className="dashboard-full-row wcfg-text-style" style={{ border: "1px solid var(--stroke, rgba(255,255,255,0.1))", borderRadius: 6, padding: "8px 10px", margin: 0 }}>
+                  <legend style={{ fontSize: 11, color: "var(--muted)", padding: "0 6px" }}>Title text</legend>
+                  <TextStyleControls form={form} setForm={setForm} prefix="title" />
+                </fieldset>
+
+                {/* 2026-12-10 (owner): the displayed value / text - KPI value,
+                    Fixed Text, divider label, meter readout. */}
+                {VALUE_STYLE_TYPES.includes(form.type) ? (
+                  <fieldset className="dashboard-full-row wcfg-text-style" style={{ border: "1px solid var(--stroke, rgba(255,255,255,0.1))", borderRadius: 6, padding: "8px 10px", margin: 0 }}>
+                    <legend style={{ fontSize: 11, color: "var(--muted)", padding: "0 6px" }}>
+                      {form.type === "fixed_text" || form.type === "divider" ? "Text" : "Value text"}
+                    </legend>
+                    <TextStyleControls form={form} setForm={setForm} prefix="value" withColor={["divider", "meter_chart"].includes(form.type)} />
+                  </fieldset>
+                ) : null}
+
+                {form.type === "divider" ? (
+                  <label>
+                    Orientation
+                    <select
+                      value={String(form.config?.divider_orientation || "horizontal") === "vertical" ? "vertical" : "horizontal"}
+                      onChange={(e) => setForm((p) => ({ ...p, config: { ...p.config, divider_orientation: e.target.value } }))}
+                    >
+                      <option value="horizontal">Horizontal (default)</option>
+                      <option value="vertical">Vertical</option>
+                    </select>
+                  </label>
+                ) : null}
+
+                {form.type === "fixed_text" ? (
+                  <label className="pwr-check dashboard-full-row" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={form.config?.text_hide_card === true}
+                      onChange={(e) => setForm((p) => ({ ...p, config: { ...p.config, text_hide_card: e.target.checked } }))}
+                    />
+                    <span>Show the text only (no card, border or title bar)</span>
+                  </label>
                 ) : null}
 
                 {/* Body text scale used by dividers / fixed_text / table_list

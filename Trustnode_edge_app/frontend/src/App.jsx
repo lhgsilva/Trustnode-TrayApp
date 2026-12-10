@@ -23505,6 +23505,11 @@ const getGatewayHealth = (gateway) => {
                 return { ids: Array.from(ids), byIpType, byTag };
               })()}
               showGridMeta={Boolean(isHostedWebClient || isPortalOnly)}
+              collectionStatus={isPortalOnly ? null : {
+                ready: Boolean(gatewayRuntimeReady),
+                paused: gatewayCollectionPaused || null,
+                running: Boolean(anyGatewayRunning),
+              }}
               widgetLatencyById={dashboardWidgetLatencyById}
               diagnosticsSummary={dashboardDiagnosticsSummary}
               onExportDiagnostics={exportDashboardDiagnostics}
@@ -23684,7 +23689,7 @@ const getGatewayHealth = (gateway) => {
                   return raw;   // bucketing failed: a truncated view beats none
                 }
               }}
-              fetchWidgetRows={async ({ fromUtc, toUtc, limit = 2000, offset = 0, gateway = "", tag = "", timeoutMs, maxAttempts, bucketSeconds = 0, bucketAgg = "avg", dataFilter = "" }) => {
+              fetchWidgetRows={async ({ fromUtc, toUtc, limit = 2000, offset = 0, gateway = "", tag = "", timeoutMs, maxAttempts, bucketSeconds = 0, bucketAgg = "avg", dataFilter = "", changesOnly = false }) => {
                 const preferCloudReads = Boolean(isHostedWebClient && endpointMode === "cloud");
                 const edgeFilter = preferCloudReads ? cloudEdgeApiFilter : null;
                 if (Number(bucketSeconds) > 0) {
@@ -23707,7 +23712,7 @@ const getGatewayHealth = (gateway) => {
                   offset,
                   gateway,
                   tag,
-                  cloudEdge: edgeFilter, dataFilter,
+                  cloudEdge: edgeFilter, dataFilter, changesOnly,
                   preferCloud: preferCloudReads,
                   timeoutMs,
                   maxAttempts,
@@ -30148,7 +30153,11 @@ const getGatewayHealth = (gateway) => {
             </div>
           ) : null}
           </div>
-          {!isPortalOnly ? (
+          {/* 2026-12-10, reported: on the Dashboard the footer and its status
+              pill covered widgets. That page shows the same status in its own
+              toolbar (DashboardDesigner collectionStatus); every other page
+              keeps the footer exactly as before. */}
+          {!isPortalOnly && activePage !== "dashboard" ? (
           <footer ref={footerRef} className={`gateway-footer ${footerCollapsed ? "collapsed" : ""}`}>
             <div className="gateway-footer-title">Enabled Gateways</div>
               <div className="gateway-footer-table">
@@ -30261,7 +30270,7 @@ const getGatewayHealth = (gateway) => {
             </div>
           </footer>
           ) : null}
-          {!isPortalOnly ? (
+          {!isPortalOnly && activePage !== "dashboard" ? (
           <button
             className={`footer-toggle-fab ${!gatewayRuntimeReady ? "checking" : (gatewayCollectionPaused ? "paused" : (anyGatewayRunning ? "running" : "stopped"))} ${footerCollapsed ? "is-collapsed" : "is-expanded"}`}
             onClick={() => setFooterCollapsed((v) => !v)}

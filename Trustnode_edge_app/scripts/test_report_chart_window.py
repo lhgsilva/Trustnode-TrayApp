@@ -147,7 +147,17 @@ def main() -> int:
         frac = lambda x: (x - left) / (right - left)
         check("Temp (the last 3 h of a 6 h window) starts at the middle of the axis, not at its left edge",
               abs(frac(min(bx)) - 0.5) < 0.02 and abs(frac(max(bx)) - 1.0) < 0.02, "Temp drawn %.2f .. %.2f" % (frac(min(bx)), frac(max(bx))))
-        check("Flow's line breaks at the 30-minute collection hole (two runs, hole at 58%-67%)",
+        # 2026-12-10, owner: "we should not have gaps when reporting the
+        # trends" - continuous by default; the section's show_gaps restores
+        # the break exactly where collection stopped.
+        check("by default Flow's line is continuous across the 30-minute hole (one run, still placed by time)",
+              len(red) == 1, "runs %s" % [(round(frac(p[0]), 3), round(frac(p[-2]), 3)) for p in red])
+        drawn.clear()
+        s6g = sec("6h")
+        s6g["show_gaps"] = True
+        rr._section_chart(s6g, styles, [])
+        red = [pts for c, pts in drawn if c.lower().endswith("ff0000")]
+        check("with 'break where collection stopped', Flow breaks at the hole (two runs, hole at 58%-67%)",
               len(red) >= 2 and any(abs(frac(pts[-2]) - (3.5 / 6)) < 0.02 for pts in red) and any(abs(frac(pts[0]) - (4.0 / 6)) < 0.02 for pts in red),
               "runs %s" % [(round(frac(p[0]), 3), round(frac(p[-2]), 3)) for p in red])
     start_lbl = datetime.fromtimestamp(w0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")

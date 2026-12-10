@@ -13,6 +13,13 @@ export const DASHBOARD_GRID_ROWS = 40;
 // hard bound for how far content may extend below the fold.
 export const DASHBOARD_GRID_VIRTUAL_ROWS = 400;
 export const DASHBOARD_GRID_VERSION = 2;
+// 2026-12-10 (owner): "the grid step is too coarse". The SAVED unit stays the
+// 40 x 40 cell above - the LAN/Lite view (backend/static/lite_view) and older
+// builds place widgets on exactly that grid - and the designer works on a
+// sub-grid DASHBOARD_GRID_SUBDIV times finer. A widget's fine position rides
+// in config.grid_fine; its x/y/w/h are always the nearest whole cell, so every
+// other reader still gets a sane layout. See toFineWidgets in layoutUtils.js.
+export const DASHBOARD_GRID_SUBDIV = 4;
 
 export const WIDGET_TYPES = [
   { key: "line_chart", label: "Line Chart", group: "Charts", defaultSize: { w: 10, h: 8 } },

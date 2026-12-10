@@ -1190,3 +1190,46 @@ Gate on the running build, real L33ER, 10 min: 156 source checks PASS;
 delivery 197.0%, cadence max 0.6 s, holes 0, chart-feed p95 29 ms,
 freshness p95 0.50 s; every tag 1,261 rows at 0.5 s, longest step 0.56 s;
 page 171-253 MB, service 222 MB flat.
+
+## 20. Small widget fixes, no false gaps in reports, cheaper trigger and aggregate reads — 2026-12-10, evening
+
+From the owner's list. Every change below is opt-in or exact: a saved widget
+or template that uses none of it looks and computes exactly as before.
+
+- **Dashboard widgets.** The footer and its status pill are hidden on the
+  Dashboard page only; the status sits after "Historical" in the designer
+  toolbar. New optional keys: `title_*` and `value_*` font size, colour,
+  bold, italic; `divider_orientation`; `text_hide_card`; `header_rules: 2`
+  (written on save - only then does an empty `header_parts` mean "none" and
+  the OEE/batch inner titles hide, so an old widget changes only after it
+  is saved again). The canvas is 4x finer (160x160) but **saved x/y/w/h
+  stay whole 40-grid cells**, because `backend/static/lite_view` draws a
+  hard-coded 40-column grid; sub-cell placement rides in
+  `config.grid_fine`. Chart Y axes size from the labels they print, never
+  wider than before. `test_dashboard_widget_style_options.mjs`.
+- **A report trend has no gaps unless asked.** The thinning theory could
+  not be reproduced - the gaps were real collection pauses. A line is
+  continuous by default; `section.show_gaps` ("Break the line where
+  collection stopped") breaks it only where consecutive READINGS are more
+  than max(10 s, 3x median) apart. `test_report_chart_no_false_gaps.py`.
+- **"Aggregate every N s" reads the minute rollup** when N is whole
+  minutes (raw for the partial edge minutes and the un-rolled tail):
+  identical buckets, 6 h 210 ms -> 25 ms on the bench store.
+  `test_agg_bucket_rollup_exact.py`.
+- **A trigger chart reads only where its start tag changed.** Simulated
+  first: per-minute aggregates lose the exact start second (rejected);
+  changes-only gives the same edges. `/historian/range?changes_only=1`
+  returns each series' first row, every value/text change, and its newest
+  row; an older edge ignores the flag and answers raw. A separate stop tag
+  stays RAW - its first matching reading after the start closes the
+  window, repeats included. `test_trigger_changes_only.py` drives the real
+  `applyTriggerRows` over both (ignoring `value_text` fails 3 text cases).
+
+Results on the running 19:16 build, real L33ER: 160 source checks PASS;
+10 min delivery 197.0%, cadence max 0.6 s, holes 0, freshness p95 0.50 s;
+every tag 1,441 of 1,441 rows at 0.5 s, max step 0.54 s, 0 errors or
+reconnects. A heavy profile (24 series + 2 trigger charts) on the running
+app: one batch 6.59 MB / ~0.4 s -> 2.78 MB / 0.26 s; each trigger read
+2.07 MB -> 907 B. The first gate run failed "more than one gateway is
+reporting" only because it started 17 s after launch and the app-metrics
+source writes every 30 s - **let the app run a minute before the gate.**

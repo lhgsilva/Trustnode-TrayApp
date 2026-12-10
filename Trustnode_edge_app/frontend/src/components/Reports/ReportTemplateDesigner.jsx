@@ -3767,6 +3767,13 @@ function SectionEditor({
                 <input type="checkbox" checked={section.show_legend !== false} onChange={(e) => onChange({ show_legend: e.target.checked })} />
                 Show legend
               </label>
+              {/* 2026-12-10, requested: "we should not have gaps when reporting
+                  the trends". Lines are continuous by default; this restores a
+                  break where collection really stopped (10 s or more). */}
+              <label className="tn-checkbox" title="Off: the line is continuous. On: the line breaks where no reading was collected for 10 s or more (for example while a collection trigger paused the gateway).">
+                <input type="checkbox" checked={section.show_gaps === true} onChange={(e) => onChange({ show_gaps: e.target.checked })} />
+                Break the line where collection stopped
+              </label>
               {/* 2026-10-16, requested: hide the timestamp X axis. On a short
                   cycle every point carries the same date, so the stamps and
                   the axis title are noise - and the space they free goes

@@ -57,6 +57,7 @@ import {
   OeeMachineComparisonWidget, OeeDataQualityWidget,
 } from "./OeeWidgets";
 import IoBlockWidget from "./IoBlockWidget";
+import { getWidgetMeta } from "./widgetRegistry";
 
 // 2026-11-16: the widget's data filter (other tags' values at the same
 // time) rides on every historian request; the server applies it.
@@ -628,6 +629,52 @@ const yAxisProps = {
   tickLine: false,
   width: 58,
 };
+
+// 2026-12-10, reported: small line/area charts wasted space between the card
+// edge and the plot - a Y axis is a fixed 58-60 px wide even when its longest
+// label is "12". Width from the labels the axis will actually print: tick
+// values stepped the way the chart library steps them (a rough step of a
+// quarter of the padded range, rounded UP to 0.05 of its power of ten - the
+// finest step it uses, so the most decimals), across the padded data range,
+// plus any label known exactly (manual ticks / bounds). Formatted with the
+// axis's own formatter at ~0.62 em per character, plus room for the tick.
+// Never wider than the old fixed width, so nothing that fitted can clip now.
+export function fitYAxisWidth(values, fmt, fontSize = 10, maxWidth = 60, minWidth = 26, exact = []) {
+  const nums = [];
+  for (const v of [...(values || []), ...(exact || [])]) {
+    if (v === null || v === undefined || v === "") continue;
+    const n = Number(v);
+    if (Number.isFinite(n)) nums.push(n);
+  }
+  if (!nums.length) return maxWidth;
+  let lo = nums[0];
+  let hi = nums[0];
+  for (const n of nums) { if (n < lo) lo = n; if (n > hi) hi = n; }
+  // The same padding the auto domain adds (2 % below, 5 % above).
+  const dlo = lo - Math.abs(lo) * 0.02 - 0.001;
+  const dhi = hi + Math.abs(hi) * 0.05 + 0.001;
+  const cands = [];
+  for (const v of exact || []) if (Number.isFinite(Number(v))) cands.push(Number(v));
+  const rough = (dhi - dlo) / 4;
+  if (Number.isFinite(rough) && rough > 0) {
+    const p = Math.pow(10, Math.floor(Math.log10(rough)));
+    const step = (Math.ceil((rough / p) * 20) / 20) * p;
+    const first = Math.floor(dlo / step) * step;
+    for (let i = 0, v = first; v <= dhi + step && i < 24; i += 1, v = first + i * step) {
+      cands.push(Number(v.toFixed(10)));
+    }
+  } else {
+    cands.push(lo, hi);
+  }
+  let chars = 1;
+  for (const v of cands) {
+    let t = "";
+    try { t = String(typeof fmt === "function" ? fmt(v) : v); } catch (_) { t = String(v); }
+    if (t.length > chars) chars = t.length;
+  }
+  const w = Math.ceil(chars * fontSize * 0.62) + 14;
+  return Math.max(minWidth, Math.min(maxWidth, w));
+}
 
 function buildAutoYDomain(series) {
   // Auto-fit Y axis — same shape Lite uses (5 % top pad, 2 % bottom pad)
@@ -1785,6 +1832,11 @@ function LiveTagChart({
           const rows = await fetcher({ dataFilter: _dfOf(cfg),
             fromUtc: "", toUtc: "", limit: 5000, offset: 0,
             gateway: trigCfg.gatewayId || "", tag: t,
+            // 2026-12-10: the start tag's window moves only where its value
+            // changes, so only those rows travel (same edges, ~1 KB instead
+            // of ~1.8 MB). A separate stop tag stays raw: its first matching
+            // reading after the start closes the window.
+            changesOnly: t === trigCfg.tag,
             timeoutMs: 8000, maxAttempts: 1,
           });
           for (const r of Array.isArray(rows) ? rows : []) got.push(r);
@@ -2248,6 +2300,19 @@ function LiveTagChart({
   // Two axes on the same side → compact fonts/widths so labels don't overlap.
   const multiLeft = !!renderedData.axesUsed?.has("left2");
   const multiRight = !!(renderedData.axesUsed?.has("right2") && (renderedData.hasRightAxis || renderedData.axesUsed?.has("right1")));
+  // 2026-12-10: a single axis on its side is as wide as its own labels
+  // (fitYAxisWidth, never wider than recharts' default 60 it had before).
+  const fitAxisWidth = (axisId, fontSize, manual) => {
+    const keys = (seriesDefs || []).filter((s) => normAxis(s.axis) === axisId).map((s) => s.id);
+    const vals = [];
+    for (const r of (renderedData.rows || [])) for (const k of keys) vals.push(r?.[k]);
+    const exact = [];
+    if (manual) {
+      exact.push(manual.lo, manual.hi);
+      if (Array.isArray(manual.ticks)) exact.push(...manual.ticks);
+    }
+    return fitYAxisWidth(vals, axisTickFmt(axisId), fontSize, 60, 26, exact);
+  };
 
   // Style knobs the editor exposes — legend, point labels, line width,
   // line dot. Per-series overrides on extras win at render time; the
@@ -2489,7 +2554,7 @@ function LiveTagChart({
               allowDataOverflow={!!manualY}
               tickFormatter={axisTickFmt("left1")}
               fontSize={multiLeft ? 9 : 10}
-              width={multiLeft ? 54 : undefined}
+              width={multiLeft ? 54 : (primaryAxisLabel ? undefined : fitAxisWidth("left1", 10, manualY))}
               label={primaryAxisLabel
                 ? { value: primaryAxisLabel, angle: -90, position: "insideLeft", fill: "var(--ink-soft, #8a98ab)", fontSize: multiLeft ? 10 : 11 }
                 : undefined}
@@ -2508,7 +2573,7 @@ function LiveTagChart({
                 allowDataOverflow={!!manualYRight}
                 tickFormatter={axisTickFmt("right1")}
                 fontSize={multiRight ? 9 : 10}
-                width={multiRight ? 54 : undefined}
+                width={multiRight ? 54 : (rightAxisLabel ? undefined : fitAxisWidth("right1", 10, manualYRight))}
                 label={rightAxisLabel
                   ? { value: rightAxisLabel, angle: 90, position: "insideRight", fill: "var(--ink-soft, #8a98ab)", fontSize: multiRight ? 10 : 11 }
                   : undefined}
@@ -2584,6 +2649,139 @@ function LiveTagChart({
 // at the bottom of this file so a 1 Hz poll that mutates dataLog
 // doesn't force every widget to re-render — only the ones whose
 // props actually change.
+// ---------------------------------------------------------------------------
+// Widget text styling (2026-12-10, owner). Every key is NEW and optional; with
+// none of them set each helper returns nothing, so a widget saved before this
+// renders exactly as it did (same DOM, same style attribute).
+//
+//   title_font_px  number   title size in px            (blank = as today)
+//   title_color    string   title colour                (blank = as today)
+//   title_bold     bool     false = normal weight       (unset = as today, bold)
+//   title_italic   bool                                 (unset = upright)
+//   value_font_px  number   value / text size in px     (blank = auto, as today)
+//   value_bold     bool     true/false                  (unset = as today)
+//   value_italic   bool                                 (unset = upright)
+//   value_color    string   (existing key, now offered for more types)
+//   header_rules   2        set by the widget editor on save: the title-bar
+//                           ticks are taken literally (none ticked = nothing
+//                           shown), the "Widget title" tick and "Hide widget
+//                           title bar" also hide the title a module widget
+//                           (OEE / batch) draws inside its own body.
+// ---------------------------------------------------------------------------
+function _posNum(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function widgetTitleTextStyle(cfg) {
+  const c = cfg || {};
+  const out = {};
+  const px = _posNum(c.title_font_px);
+  if (px !== null) out.fontSize = `${Math.max(6, Math.min(96, px))}px`;
+  const color = String(c.title_color || "").trim();
+  if (color) out.color = color;
+  if (c.title_bold === true) out.fontWeight = 700;
+  else if (c.title_bold === false) out.fontWeight = 400;
+  if (c.title_italic === true) out.fontStyle = "italic";
+  return Object.keys(out).length ? out : null;
+}
+
+export function widgetValueTextStyle(cfg) {
+  const c = cfg || {};
+  const out = {};
+  const px = _posNum(c.value_font_px);
+  if (px !== null) out.fontSize = `${Math.max(6, Math.min(400, px))}px`;
+  if (c.value_bold === true) out.fontWeight = 700;
+  else if (c.value_bold === false) out.fontWeight = 400;
+  if (c.value_italic === true) out.fontStyle = "italic";
+  return out;
+}
+
+// Which title-bar pieces are on. Legacy: an empty or missing list means all
+// three. A widget saved by the current editor (header_rules >= 2) means what
+// its ticks say, including none.
+export function widgetHeaderPartsEnabled(cfg) {
+  const c = cfg || {};
+  const cfgParts = c.header_parts;
+  const literal = Number(c.header_rules) >= 2;
+  return Array.isArray(cfgParts) && (cfgParts.length || literal)
+    ? new Set(cfgParts.map((x) => String(x).toLowerCase()))
+    : new Set(["value", "tag", "title"]);
+}
+
+// True when the widget's title should not be drawn anywhere - neither in the
+// title bar nor inside a module widget's own body. Legacy widgets: never.
+export function widgetTitleHidden(cfg) {
+  const c = cfg || {};
+  if (Number(c.header_rules) < 2 || !Number.isFinite(Number(c.header_rules))) return false;
+  if (c.hide_widget_header) return true;
+  return !widgetHeaderPartsEnabled(c).has("title");
+}
+
+// The text inside a widget's title bar. `parts` is the designer's
+// widgetHeaderParts(widget) (null for types with no live value / tag).
+// Extracted 2026-12-10 from DashboardDesigner so it can be tested; the output
+// for a widget without the new keys is unchanged node for node.
+export function DashboardWidgetHeaderTitle({ widget, parts }) {
+  const cfg = widget?.config || {};
+  const titleStyle = widgetTitleTextStyle(cfg);
+  const enabled = widgetHeaderPartsEnabled(cfg);
+  if (!parts) {
+    // Operator 2026-06-16: non-chart widgets (KPIs,
+    // text, table, image, …) should honour the
+    // operator-edited title. Falling back to the
+    // widget-type label ("Value KPI (Tag)") ignored
+    // the title field entirely.
+    const text = String(widget?.title || getWidgetMeta(widget?.type)?.label || widget?.type);
+    // 2026-12-10: the "Widget title" tick now applies to these types too
+    // (it did nothing before) - only for widgets saved by the current editor.
+    if (Number(cfg.header_rules) >= 2 && !enabled.has("title")) return null;
+    return titleStyle ? <span className="dashboard-widget-head-title" style={titleStyle}>{text}</span> : text;
+  }
+  // Operator 2026-06-16: which header pieces show is
+  // configurable per widget. cfg.header_parts is an
+  // array of: "value" | "tag" | "title" (the
+  // operator-edited widget title). Empty/missing →
+  // legacy default of all three.
+  const showValue = enabled.has("value");
+  const showTag = enabled.has("tag");
+  const showTitle = enabled.has("title");
+  const joiner = (key) => <span className="dashboard-widget-head-sep">|</span>;
+  const items = Array.isArray(parts.seriesItems) ? parts.seriesItems : [];
+  if (items.length >= 1) {
+    // Multi-series widget: render one "value | tag" pair
+    // per visible series so the operator can read every
+    // current value without opening the chart legend.
+    const scaleStyle = (() => { const sc = Number(cfg.font_title_scale); return Number.isFinite(sc) && sc > 0 && sc !== 1 ? { fontSize: `${Math.max(0.3, Math.min(4, sc))}em` } : undefined; })();
+    return (
+      <span className="dashboard-widget-head-text">
+        {items.map((it, idx) => {
+          const pieces = [];
+          if (idx > 0) pieces.push(<span key={`sep-${idx}`} className="dashboard-widget-head-sep">·</span>);
+          if (showValue) pieces.push(<span key={`v-${idx}`} className="dashboard-widget-head-value" style={{ color: it.color, ...(it.textScale && it.textScale !== 1 ? { fontSize: `${it.textScale}em` } : {}) }}>{it.value}</span>);
+          if (showValue && showTag) pieces.push(<span key={`vt-${idx}`} className="dashboard-widget-head-sep">|</span>);
+          if (showTag) pieces.push(<span key={`t-${idx}`}>{it.tag}</span>);
+          return <React.Fragment key={`hd-${idx}`}>{pieces}</React.Fragment>;
+        })}
+        {showTitle && (showValue || showTag) ? joiner("title") : null}
+        {showTitle ? <span style={titleStyle ? { ...(scaleStyle || {}), ...titleStyle } : scaleStyle}>{parts.typeLabel}</span> : null}
+      </span>
+    );
+  }
+  const segments = [];
+  if (showValue) segments.push(
+    <span key="v" className="dashboard-widget-head-value" style={{ color: String(widget?.color || "#14a89a") }}>{parts.latestValue}</span>
+  );
+  if (showTag) segments.push(<span key="t">{parts.plcTag}</span>);
+  if (showTitle) segments.push(<span key="ti" style={titleStyle || undefined}>{parts.typeLabel}</span>);
+  return (
+    <span className="dashboard-widget-head-text">
+      {segments.flatMap((node, i) => i === 0 ? [node] : [<span key={`sep-${i}`} className="dashboard-widget-head-sep">|</span>, node])}
+    </span>
+  );
+}
+
 function DashboardWidgetCardImpl({
   widget,
   dataLogView,
@@ -4637,6 +4835,11 @@ function DashboardWidgetCardImpl({
 
       if (!hasMultiSeries) {
         // Original single-series fast path.
+        // 2026-12-10: the Y axis is as wide as its labels (fitYAxisWidth),
+        // never wider than the 58 px it always had.
+        const singleYWidth = fitYAxisWidth(
+          seriesDrawn.map((p) => p?.value), yAxisPresetProps.tickFormatter, 11, 58, 26,
+          [...(manualYTicks || []), ...(Array.isArray(yDomain) ? yDomain.filter((d) => typeof d === "number") : [])]);
         return (
           <div
             className={`dashboard-widget-block dashboard-widget-block-chart ${panEnabled ? "is-pannable" : ""}`}
@@ -4653,7 +4856,7 @@ function DashboardWidgetCardImpl({
                     <AreaChart data={seriesDrawn} margin={chartMargin}>
                       <CartesianGrid stroke="var(--line, rgba(255,255,255,0.07))" strokeDasharray="3 3" />
                       <XAxis {...buildXAxisProps(seriesDrawn, cfg, { domain: windowDomain, followData: windowFollowsData, categorical: Boolean(xLabelOf), labelOf: xLabelOf })} />
-                      <YAxis {...yAxisPresetProps} domain={yDomain} ticks={manualYTicks || undefined} allowDataOverflow={!!manualY} />
+                      <YAxis {...yAxisPresetProps} width={singleYWidth} domain={yDomain} ticks={manualYTicks || undefined} allowDataOverflow={!!manualY} />
                       <Tooltip
                         {...chartTooltipProps}
                         formatter={(v) => fmtValueByUnit(v, primaryUnit, primarySuffix)}
@@ -4685,7 +4888,7 @@ function DashboardWidgetCardImpl({
                       {renderBarPattern(primaryColor)}
                       <CartesianGrid stroke="var(--line, rgba(255,255,255,0.07))" strokeDasharray="3 3" />
                       <XAxis {...buildXAxisProps(seriesDrawn, cfg, { categorical: true, labelOf: xLabelOf })} />
-                      <YAxis {...yAxisPresetProps} domain={yDomain} ticks={manualYTicks || undefined} allowDataOverflow={!!manualY} />
+                      <YAxis {...yAxisPresetProps} width={singleYWidth} domain={yDomain} ticks={manualYTicks || undefined} allowDataOverflow={!!manualY} />
                       <Tooltip
                         {...chartTooltipProps}
                         formatter={(v) => fmtValueByUnit(v, primaryUnit, primarySuffix)}
@@ -4710,7 +4913,7 @@ function DashboardWidgetCardImpl({
                     <LineChart data={seriesDrawn} margin={chartMargin}>
                       <CartesianGrid stroke="var(--line, rgba(255,255,255,0.07))" strokeDasharray="3 3" />
                       <XAxis {...buildXAxisProps(seriesDrawn, cfg, { domain: windowDomain, followData: windowFollowsData, categorical: Boolean(xLabelOf), labelOf: xLabelOf })} />
-                      <YAxis {...yAxisPresetProps} domain={yDomain} ticks={manualYTicks || undefined} allowDataOverflow={!!manualY} />
+                      <YAxis {...yAxisPresetProps} width={singleYWidth} domain={yDomain} ticks={manualYTicks || undefined} allowDataOverflow={!!manualY} />
                       <Tooltip
                         {...chartTooltipProps}
                         formatter={(v) => fmtValueByUnit(v, primaryUnit, primarySuffix)}
@@ -4740,6 +4943,19 @@ function DashboardWidgetCardImpl({
       // ---- Multi-series ComposedChart ---------------------------------------
       const data = decimateRows(multiSeriesData, ["value", ...extraSeriesDefs.map((d) => `s_${d.id}`)], CHART_DRAW_CAP);
       const dataNonEmpty = data.length > 0;
+      // 2026-12-10: a lone left axis is as wide as its labels (never wider
+      // than before). Its values: the primary, every extra on Left 1, and
+      // any limit line drawn against it.
+      const left1Width = (() => {
+        if (heavyMultiLeft || primaryAxisLabel) return undefined;
+        const keys = ["value", ...extraSeriesDefs.filter((d) => normAxis2(d.axis) === "left1").map((d) => `s_${d.id}`)];
+        const vals = [];
+        for (const r of data) for (const k of keys) vals.push(r?.[k]);
+        for (const l of (resolvedLimitLines || [])) if (normAxis2(l.axis) === "left1") vals.push(l.resolved_value);
+        const exact = [...(Array.isArray(manualYTicks) ? manualYTicks : []),
+          ...(Array.isArray(yDomain) ? yDomain.filter((d) => typeof d === "number") : [])];
+        return fitYAxisWidth(vals, heavyAxisTickFmt("left1"), 11, 58, 26, exact);
+      })();
       // Debug aid: count how many points each series has in the combined
       // dataset. Surfaced as a hidden HTML attribute so we can inspect via
       // the browser inspector if a series still ends up invisible.
@@ -4840,6 +5056,7 @@ function DashboardWidgetCardImpl({
                     yAxisId="left1"
                     {...yAxisPresetProps}
                     {...stackAxisProps(heavyMultiLeft)}
+                    {...(left1Width ? { width: left1Width } : {})}
                     tickFormatter={heavyAxisTickFmt("left1")}
                     domain={yDomain}
                     ticks={manualYTicks || undefined}
@@ -5369,7 +5586,12 @@ function DashboardWidgetCardImpl({
               <div className="dashboard-meter-pointer-cap" />
             </div>
             <div className="dashboard-meter-caption">
-              <div className="dashboard-meter-caption-value">{value === null ? "-" : value.toFixed(2)}</div>
+              <div className="dashboard-meter-caption-value" style={(() => {
+                // 2026-12-10: value colour / size / bold / italic - nothing
+                // set, no style attribute, exactly as before.
+                const vs = { ...(String(cfg.value_color || "").trim() ? { color: String(cfg.value_color).trim() } : {}), ...widgetValueTextStyle(cfg) };
+                return Object.keys(vs).length ? vs : undefined;
+              })()}>{value === null ? "-" : value.toFixed(2)}</div>
               <div className="dashboard-meter-caption-pct">{Number.isFinite(currentPct) ? `${currentPct.toFixed(1)}%` : "-"}</div>
             </div>
           </div>
@@ -5450,7 +5672,7 @@ function DashboardWidgetCardImpl({
             : null);
       return (
         <div className="dashboard-widget-block dashboard-kpi-block">
-          <div className="dashboard-kpi-text" style={{ fontSize: `${textSize}px`, ...(valueColor ? { color: valueColor } : {}) }}
+          <div className="dashboard-kpi-text" style={{ fontSize: `${textSize}px`, ...(valueColor ? { color: valueColor } : {}), ...widgetValueTextStyle(cfg) }}
             title={liveDisplay || undefined}>
             <span>
               {liveDisplay ?? (displayTag || "-")}{unitSuffix ? <span className="dashboard-kpi-unit" style={unitStyle}>{unitSuffix}</span> : null}
@@ -5497,7 +5719,7 @@ function DashboardWidgetCardImpl({
           <div className="dashboard-widget-block dashboard-kpi-block">
             <div
               className="dashboard-kpi-value dashboard-kpi-text-value"
-              style={{ color: valueColor, fontSize: `${textSize}px` }}
+              style={{ color: valueColor, fontSize: `${textSize}px`, ...widgetValueTextStyle(cfg) }}
               title={textValue}
             >
               <span>
@@ -5511,7 +5733,7 @@ function DashboardWidgetCardImpl({
         <div className="dashboard-widget-block dashboard-kpi-block">
           <div
             className="dashboard-kpi-value"
-            style={{ color: valueColor, fontSize: `${valueSize}px` }}
+            style={{ color: valueColor, fontSize: `${valueSize}px`, ...widgetValueTextStyle(cfg) }}
           >
             <span>
               {value === null ? "-" : formatWidgetValue(cfg, value)}{unitSuffix ? <span className="dashboard-kpi-unit" style={unitStyle}>{unitSuffix}</span> : null}
@@ -5527,18 +5749,24 @@ function DashboardWidgetCardImpl({
         const valueColor = String(cfg.value_color || "").trim() || undefined;
       return (
         <div className="dashboard-widget-block">
-          <div className="dashboard-fixed-text" style={{ fontSize: `${fixedSize}px`, ...(valueColor ? { color: valueColor } : {}) }}>
+          <div className="dashboard-fixed-text" style={{ fontSize: `${fixedSize}px`, ...(valueColor ? { color: valueColor } : {}), ...widgetValueTextStyle(cfg) }}>
             {effectiveDataSourceType === "computed" ? (buildFixedText(cfg.text || "", computedItemsWithQuery) || cfg.text || "-") : (cfg.text || "-")}
           </div>
         </div>
       );
       }
-    case "divider":
+    case "divider": {
+      // 2026-12-10: divider_orientation "vertical" draws the rule top to
+      // bottom (default "horizontal", as before). The label takes the value
+      // colour / size / bold / italic when set; unset, no style attribute.
+      const vertical = String(cfg.divider_orientation || "horizontal") === "vertical";
+      const labelStyle = { ...(String(cfg.value_color || "").trim() ? { color: String(cfg.value_color).trim() } : {}), ...widgetValueTextStyle(cfg) };
       return (
-        <div className="dashboard-divider-block">
-          <span>{cfg.text || ""}</span>
+        <div className={vertical ? "dashboard-divider-block is-vertical" : "dashboard-divider-block"}>
+          <span style={Object.keys(labelStyle).length ? labelStyle : undefined}>{cfg.text || ""}</span>
         </div>
       );
+    }
     case "table_list": {
       const tableColumns = Array.isArray(cfg.query_table_columns) && cfg.query_table_columns.length
         ? cfg.query_table_columns
