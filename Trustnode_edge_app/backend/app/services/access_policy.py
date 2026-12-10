@@ -126,6 +126,19 @@ VIEWER_EXPORT_ALLOW = (
     re.compile(r"^/api/historian/export$"),
 )
 
+# 2026-12-10: reads that use POST only because the request list goes in the
+# body. They change nothing, so they are reads for the role AND the remote
+# rule - a LAN viewer's dashboard must be able to use them.
+READ_POST_PATHS = (
+    re.compile(r"^/api/app-store/historian/batch$"),
+)
+
+
+def _is_read(method: str, path: str) -> bool:
+    if method in READ_METHODS:
+        return True
+    return method == "POST" and any(p.search(path) for p in READ_POST_PATHS)
+
 NEUTRAL_PREFIXES = (
     "/api/v1/",
     "/api/lite-local/",
@@ -316,7 +329,7 @@ def require_module(key: str):
 # --------------------------------------------------------------------------
 def _required_roles(method: str, path: str) -> Optional[set]:
     """Return the role set allowed for this mutation, or None for 'any role'."""
-    if method in READ_METHODS:
+    if _is_read(method, path):
         # Most reads stay open to any authenticated session — dashboards,
         # historian and alarms are exactly what a View seat is sold for. A short
         # list is not: other people's accounts, the machine's own configuration
@@ -373,7 +386,7 @@ def evaluate(request: Any, payload: Dict[str, Any]) -> Tuple[bool, str, str]:
         if required is not None and role not in required:
             reason = f"role '{role}' may not {method} {path}"
         # network rule: remote mutations additionally need remote_admin_lan
-        if not reason and remote and method not in READ_METHODS and not any(path.startswith(p) for p in NEUTRAL_PREFIXES):
+        if not reason and remote and not _is_read(method, path) and not any(path.startswith(p) for p in NEUTRAL_PREFIXES):
             lic_eff = _effective(license_gate_mode(), remote)
             if lic_eff != "off" and not has_module("remote_admin_lan"):
                 reason = "remote configuration requires the 'remote_admin_lan' licence module"

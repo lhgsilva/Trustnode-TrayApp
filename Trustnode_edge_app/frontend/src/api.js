@@ -1562,6 +1562,74 @@ export async function getAppStoreHistorian(limit = 1000, cloudEdge = null) {
   return res.json();
 }
 
+// ---------------------------------------------------------------- historian batch
+// 2026-12-10, measured on a customer-shaped store: one dashboard profile
+// switch sent 70 historian GETs (27 MB) through the 4-at-a-time gate, and
+// the last chart drew after 5.7 s on a fast PC - much longer at the
+// customer, worse with the carousel. Every chart still asks for exactly
+// what it asked for; the asks made within a few milliseconds of each other
+// travel as ONE POST /historian/batch (a read; writes and POSTs skip the
+// gate), and identical asks in flight share one answer. The backend runs
+// each item through the same route as the single GET. Any failure of the
+// batch itself - an older backend without it, a refusal, a network error -
+// falls back to the single GET for that ask, i.e. to what happened before.
+const _HB = { queue: [], timer: null, inflight: new Map(), offUntil: 0 };
+const HB_WINDOW_MS = 12;
+const HB_MAX_ITEMS = 50;
+
+function _hbKey(path, params) {
+  return path + "?" + Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join("&");
+}
+
+async function _hbFlush() {
+  _HB.timer = null;
+  const batch = _HB.queue.splice(0, HB_MAX_ITEMS);
+  if (_HB.queue.length) _HB.timer = setTimeout(_hbFlush, 0);
+  if (!batch.length) return;
+  let results = null;
+  try {
+    const res = await fetchWithTimeout(`${getAppStoreApiBase()}/api/app-store/historian/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requests: batch.map((b, i) => ({ id: String(i), path: b.path, params: b.params })) }),
+    }, 30000);
+    if (res.ok) {
+      const body = await res.json();
+      results = body && body.results ? body.results : null;
+    } else if (res.status === 404 || res.status === 405) {
+      _HB.offUntil = Date.now() + 10 * 60 * 1000;      // an older backend: stop asking for a while
+    }
+  } catch (_) {
+    results = null;
+  }
+  batch.forEach((b, i) => {
+    const r = results ? results[String(i)] : null;
+    if (r && r.status === 200) b.resolve({ ok: true, body: r.body });
+    else if (r && r.status && r.status !== 413 && r.status !== 503) b.resolve({ ok: false, status: r.status });
+    else b.resolve(null);                               // null = ask the single GET instead
+  });
+}
+
+// { ok:true, body } | { ok:false, status } | null (use the single GET)
+function historianBatched(path, params) {
+  if (Date.now() < _HB.offUntil) return Promise.resolve(null);
+  const key = _hbKey(path, params);
+  const shared = _HB.inflight.get(key);
+  if (shared) return shared;
+  const p = new Promise((resolve) => {
+    _HB.queue.push({ path, params, resolve });
+    if (!_HB.timer) _HB.timer = setTimeout(_hbFlush, HB_WINDOW_MS);
+  }).finally(() => { _HB.inflight.delete(key); });
+  _HB.inflight.set(key, p);
+  return p;
+}
+
+function _paramsObject(searchParams) {
+  const o = {};
+  for (const [k, v] of searchParams.entries()) o[k] = v;
+  return o;
+}
+
 // 2026-10-28: where a trigger-windowed chart should START.
 //
 // Asks the edge for the most recent moment the condition BECAME true - a
@@ -1584,6 +1652,8 @@ export async function getHistorianTriggerWindow({
     params.set("stop_operator", String(stopOperator || "=="));
     params.set("stop_value", String(stopValue ?? ""));
   }
+  const viaBatch = await historianBatched("trigger-window", _paramsObject(params));
+  if (viaBatch) return viaBatch.ok ? viaBatch.body : { ok: false, found: false, from_utc: "", to_utc: "" };
   const res = await fetchWithTimeout(
     `${getAppStoreApiBase()}/api/app-store/historian/trigger-window?${params.toString()}`,
     { method: "GET", headers: { "Content-Type": "application/json" } }, 20000);
@@ -1615,6 +1685,12 @@ export async function getAppStoreHistorianRange({
   if (tag) params.set("tag", String(tag));
   if (dataFilter) params.set("data_filter", typeof dataFilter === "string" ? dataFilter : JSON.stringify(dataFilter));
   if (typeof preferCloud === "boolean") params.set("prefer_cloud", preferCloud ? "true" : "false");
+  // A cloud-edge read goes to another place: never batched.
+  if (!cloudEdge) {
+    const viaBatch = await historianBatched("range", _paramsObject(params));
+    if (viaBatch && viaBatch.ok) return viaBatch.body;
+    if (viaBatch && !viaBatch.ok) throw new Error("App store historian range fetch failed");
+  }
   const baseUrl = `${getAppStoreApiBase()}/api/app-store/historian/range?${params.toString()}`;
   const url = appendCloudEdgeParams(baseUrl, cloudEdge);
   let lastErr = null;
@@ -1667,6 +1743,11 @@ export async function getAppStoreHistorianAgg({
   if (dataFilter) params.set("data_filter", typeof dataFilter === "string" ? dataFilter : JSON.stringify(dataFilter));
   if (source) params.set("source", String(source));
   params.set("limit", String(limit));
+  if (!cloudEdge) {
+    const viaBatch = await historianBatched("agg", _paramsObject(params));
+    if (viaBatch && viaBatch.ok) return viaBatch.body;
+    if (viaBatch && !viaBatch.ok) throw new Error("Historian agg fetch failed");
+  }
   const baseUrl = `${getAppStoreApiBase()}/api/app-store/historian/agg?${params.toString()}`;
   const url = appendCloudEdgeParams(baseUrl, cloudEdge);
   let lastErr = null;

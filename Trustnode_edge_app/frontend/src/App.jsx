@@ -5602,9 +5602,14 @@ function AppShell() {
   // and a restart needs no state to have survived.
   const [triggerWindows, setTriggerWindows] = useState({});
   useEffect(() => {
+    // 2026-12-10: only the legacy widgets that carry a top-level gateway_id
+    // read this (dashboardItems drops every other widget). Current trend
+    // widgets resolve their own window in LiveTagChart, so polling for them
+    // every 15 s - and on every profile switch - was a read nobody used.
     const wanted = (Array.isArray(dashboardWidgets) ? dashboardWidgets : [])
       .filter((w) => String(w?.config?.window_mode || "") === "trigger"
-                     && String(w?.config?.window_tag_name || "").trim());
+                     && String(w?.config?.window_tag_name || "").trim()
+                     && String(w?.gateway_id || "").trim());
     if (!wanted.length) {
       setTriggerWindows((prev) => (Object.keys(prev).length ? {} : prev));
       return;
@@ -5652,6 +5657,12 @@ function AppShell() {
   const appStorePersistInFlightRef = useRef(false);
   const appStoreLastPersistSignatureRef = useRef("");
   const dashboardDomainSaveTimerRef = useRef(null);
+  // 2026-12-10: set by the dashboard carousel just before it switches
+  // profile. That switch is a VIEW change - every profile is already saved -
+  // so the next dashboard save is skipped instead of writing the whole
+  // dashboard document on every carousel turn. A profile picked by hand
+  // still saves, as before.
+  const dashboardCarouselSwitchRef = useRef(false);
   // Set when the OPERATOR empties the dashboard (removing the last widget).
   // Only then may an empty widget list be persisted; the server refuses every
   // other empty write so a bad render can never clear a saved dashboard.
@@ -7994,6 +8005,10 @@ function AppShell() {
     // the operator was told their configuration had failed to save when
     // they had only opened a page.
     if (!canWriteSharedConfigNow()) return; // Phase B 2026-08-22: never write for viewer/client sessions
+    if (dashboardCarouselSwitchRef.current) {
+      dashboardCarouselSwitchRef.current = false;
+      return;   // a carousel turn: nothing changed that is not already saved
+    }
     if (dashboardDomainSaveTimerRef.current) {
       clearTimeout(dashboardDomainSaveTimerRef.current);
       dashboardDomainSaveTimerRef.current = null;
@@ -23429,6 +23444,7 @@ const getGatewayHealth = (gateway) => {
 
           {activePage === "dashboard" ? (
             <DashboardDesigner
+              onCarouselSwitch={() => { dashboardCarouselSwitchRef.current = true; }}
               triggerRules={triggerRules}
               canEdit={canEditPage("dashboard")}
               serverProfiles={dashboardProfiles}

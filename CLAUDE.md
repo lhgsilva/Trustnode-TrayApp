@@ -1139,3 +1139,54 @@ Results on the real L33ER, 10 minutes, 10:27 UTC build: gate PASS, delivery
 1,200 rows at 0.5 s, longest step 0.56 s, including across a page-process
 kill (reloaded in seconds); 0 read errors, 0 watchdog restarts, 0 budget
 refusals; page memory 102-110 MB, service 205 MB flat.
+
+## 19. A light dashboard: one batch per profile, no reload that blanks a chart — 2026-12-10
+
+Reported at a customer: two machines, several dashboard profiles of 2-, 3-
+and 5-series charts, some windowed by a test's start/stop trigger, carousel
+on; switching profile was "incredibly slow", widgets loaded one by one, and
+charts went Loading -> empty -> data. Measured on a customer-shaped store
+(2 gateways x 60 tags x 6 h at 1 s, scratch only, bench backend on :8011):
+one profile of 8 live + 2 trigger charts x 3 series = **70 requests, 27 MB,
+last chart 4.4-5.7 s** on a fast PC. Causes and fixes, each guarded:
+
+- **Every ask queued through the 4-at-a-time gate.** Asks made within 12 ms
+  now travel as one `POST /api/app-store/historian/batch` (api.js
+  `historianBatched`); the backend runs each item through the SAME route
+  function as the single GET, with the caller's request, one read slot for
+  the batch. Identical asks in flight share one answer. Any batch failure
+  (an older backend: 404/405 -> off for 10 min) falls back to the single
+  GET. The path is a READ in access_policy (`READ_POST_PATHS`), for the role
+  check and the remote rule. Never batch a cloud-edge read.
+- **The card fetched rows for charts LiveTagChart draws, and threw them
+  away.** `drawnByLiveChart` is computed once before the fetch effects and
+  reused at render (`usesLiveChart`); both effects return early for it.
+- **A trigger chart loaded 5000 raw readings per series before its window
+  was known, then the run again, then once more** - the seed set
+  `seedBucketMs`, which fed `groupBucketMs`, which was a seed dependency.
+  The seed now waits for the window (`trigResolved`) and depends on
+  `explicitGroupBucketMs` only.
+- **A reload cleared the chart first.** With data on screen the seed builds
+  its history aside and swaps it in, keeping live rows that arrived
+  meanwhile; "Loading" only for a chart that has never had data.
+- **A profile switch rebuilt every chart from nothing.** `LIVE_CHART_STATE`
+  keeps each live chart's buffers for 15 min, keyed by widget id and checked
+  against its whole configuration; coming back draws at once.
+- **/historian/trigger-window read and sorted 20,000 readings per call**
+  (2.2 s avg). Same rule, newest-first in chunks, stops at the first false
+  reading; 2 s shared answer. **Every carousel turn PUT the whole dashboard
+  document** - `onCarouselSwitch` skips that save (a hand-picked profile
+  still saves). The App-level 15 s trigger poll now runs only for legacy
+  widgets with a top-level gateway_id (the only readers).
+
+After: **2 requests, 5.9 MB, last chart drawable at 0.88 s** on the same
+backend and store. Guards: test_dashboard_batch_and_trigger.py,
+test_dashboard_profile_switch_light.mjs (fails 5 checks on the old code),
+test_dashboard_charts_live_light.mjs now in the gate. Remaining weight: each
+trigger chart still reads 5000 raw readings of its trigger tag to find the
+window client-side (kept: it handles "stop when the same tag goes false",
+which the server endpoint does not).
+Gate on the running build, real L33ER, 10 min: 156 source checks PASS;
+delivery 197.0%, cadence max 0.6 s, holes 0, chart-feed p95 29 ms,
+freshness p95 0.50 s; every tag 1,261 rows at 0.5 s, longest step 0.56 s;
+page 171-253 MB, service 222 MB flat.

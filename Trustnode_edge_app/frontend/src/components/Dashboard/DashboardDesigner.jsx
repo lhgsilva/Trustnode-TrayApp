@@ -973,6 +973,7 @@ function buildDefaultForm(type = "line_chart") {
 }
 
 export function DashboardDesigner({
+  onCarouselSwitch = null,
   triggerRules = [],
   canEdit,
   // Saved layouts, held in the shared dashboard document (2026-08-23).
@@ -1134,6 +1135,9 @@ export function DashboardDesigner({
       setDashboardTagColors(payload.tag_colors);
     }
   }, [setWidgets, setDashboardMode, setDashboardPerRow, setDashboardTagColors]);
+
+  const onCarouselSwitchRef = useRef(onCarouselSwitch);
+  onCarouselSwitchRef.current = onCarouselSwitch;
 
   const handleLoadProfile = useCallback((name) => {
     const cleanName = String(name || "").trim();
@@ -1378,6 +1382,9 @@ export function DashboardDesigner({
       if (next && next.name && next.name !== currentName) {
         // Reuse the normal load path so the layout, mode, columns and tag
         // colors all swap exactly as if the operator picked the profile.
+        // 2026-12-10: but tell App this is the carousel, so it does not save
+        // the whole dashboard document on every turn.
+        if (typeof onCarouselSwitchRef.current === "function") onCarouselSwitchRef.current();
         applyProfilePayload(next);
         setActiveProfileName(next.name);
       }

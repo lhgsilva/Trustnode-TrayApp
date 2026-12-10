@@ -551,6 +551,9 @@ SOURCE_CHECKS = [
     ("the portal master can always be recovered", "test_master_recovery_flow.py"),
     ("the portal is Supabase-only; an edge's cloud needs a database and a licence", "test_portal_supabase_only.py"),
     ("a slow gateway's live rows reach the dashboard", "test_dashboard_merge_keeps_slow_gateway.mjs"),
+    ("a dashboard profile is one batch; the trigger start reads only what it needs", "test_dashboard_batch_and_trigger.py"),
+    ("a profile switch is light and a chart never flicks", "test_dashboard_profile_switch_light.mjs"),
+    ("the live chart keeps its picture (jsdom)", "test_dashboard_charts_live_light.mjs"),
     # 2026-10-20 storage work: the archive that let 7.8 GB of legacy files
     # go without losing the 10.6M readings only they still held; the four
     # retention dials that were declared and read by nothing; and the

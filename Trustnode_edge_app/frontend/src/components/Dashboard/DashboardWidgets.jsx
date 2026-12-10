@@ -64,6 +64,29 @@ const _dfOf = (c) => (c && c.data_filter && typeof c.data_filter === "object" ? 
 const LAST_WIDGET_DIRECT_STATS_CACHE = new Map();
 const LAST_WIDGET_RULE_STATS_CACHE = new Map();
 const LAST_WIDGET_ROWS_CACHE = new Map();
+// 2026-12-10, reported at a customer (two machines, several dashboard
+// profiles, carousel): a profile switch rebuilt every live chart from
+// nothing - "Loading", then empty, then data - and every return to a
+// profile loaded it all again. A live chart's buffers now outlive its card:
+// coming back within LIVE_CHART_STATE_TTL_MS with the same configuration
+// draws at once and only the gap is fetched. Keyed by widget id, checked
+// against the widget's whole configuration.
+const LIVE_CHART_STATE = new Map();
+const LIVE_CHART_STATE_TTL_MS = 15 * 60 * 1000;
+function _liveChartStateFor(widgetId, key) {
+  const hit = LIVE_CHART_STATE.get(String(widgetId || ""));
+  if (!hit || hit.key !== key || Date.now() - hit.at > LIVE_CHART_STATE_TTL_MS) return null;
+  return hit;
+}
+function _liveChartStateSave(widgetId, entry) {
+  if (!widgetId) return;
+  const now = Date.now();
+  for (const [k, v] of LIVE_CHART_STATE) {
+    if (now - v.at > LIVE_CHART_STATE_TTL_MS) LIVE_CHART_STATE.delete(k);
+  }
+  if (LIVE_CHART_STATE.size > 200) LIVE_CHART_STATE.delete(LIVE_CHART_STATE.keys().next().value);
+  LIVE_CHART_STATE.set(String(widgetId), { ...entry, at: now });
+}
 
 function parseNumber(v) {
   // ABSENT is null, never 0. Number(null) === 0 passes isFinite, which made
@@ -1298,6 +1321,11 @@ function LiveTagChart({
   // 2026-11-16: live rows obey the widget's data filter like the stored ones.
   const dataLogView = useMemo(() => rowsPassDataFilter(dataLogViewIn, cfg?.data_filter), [dataLogViewIn, cfg?.data_filter]);
   const widgetType = String(widget?.type || "line_chart");
+  // 2026-12-10: what this chart held when its card last left the screen.
+  const restoreKey = `${widget?.type || ""}#${JSON.stringify(widget?.config || {})}`;
+  const restoredRef = useRef(undefined);
+  if (restoredRef.current === undefined) restoredRef.current = _liveChartStateFor(widget?.id, restoreKey);
+  const restored = restoredRef.current;
   const capacity = Math.max(5, Math.min(5000, Number(cfg?.readings_count || 60)));
 
   // Trigger window. Operator 2026-10-30: "a chart that restarts the X
@@ -1323,13 +1351,17 @@ function LiveTagChart({
       cfg?.window_operator, cfg?.window_value, cfg?.window_stop_tag,
       cfg?.window_stop_operator, cfg?.window_stop_value]);
 
-  const [trigWin, setTrigWin] = useState({ start: 0, end: 0 });
+  const [trigWin, setTrigWin] = useState(() => (restored && restored.trigWin) || { start: 0, end: 0 });
+  // 2026-12-10: a trigger chart loads its history ONCE, after its window is
+  // known (it used to load 5000 raw readings per series first, then all
+  // over again from the test start).
+  const [trigResolved, setTrigResolved] = useState(() => !!restored);
   // 2026-11-16: the bucket the history was loaded with (ms), a floor for
   // what counts as a gap; and the latest live rows, for the history replay.
-  const [seedBucketMs, setSeedBucketMs] = useState(0);
+  const [seedBucketMs, setSeedBucketMs] = useState(() => (restored && restored.seedBucketMs) || 0);
   const liveRowsRef = useRef(dataLogView);
   useEffect(() => { liveRowsRef.current = dataLogView; });
-  const trigWinRef = useRef({ start: 0, end: 0, on: false, seen: -Infinity });
+  const trigWinRef = useRef((restored && restored.trigRef) || { start: 0, end: 0, on: false, seen: -Infinity });
   // A run can be far longer than `readings_count`, so the ring buffer must
   // not be sized by it while a window is in force.
   const bufferCap = trigCfg ? 20000 : capacity * 2;
@@ -1450,16 +1482,27 @@ function LiveTagChart({
   // Ring buffers — one Map per series. Map<tsMs, scaledValue> so dedupe
   // is automatic. We never mutate; we replace the ref on each update so
   // the render derivation can rely on identity changes.
-  const buffersRef = useRef(null);
+  const buffersRef = useRef((restored && restored.buffers) || null);
   // Track the highest ts we've ingested per series so we can append
   // only strictly newer WS rows.
-  const lastSeenTsRef = useRef(null);
+  const lastSeenTsRef = useRef((restored && restored.lastSeen) || null);
   // Identity-keyed last seen timestamp for detecting WS drops + reseed.
   const lastIngestWallclockRef = useRef(Date.now());
   // Force re-render tick. Bumped whenever ring buffer changes.
   const [tick, setTick] = useState(0);
   const [seedError, setSeedError] = useState("");
-  const [seedReady, setSeedReady] = useState(false);
+  const [seedReady, setSeedReady] = useState(() => !!restored);
+  // Keep what this chart holds when its card leaves the screen (2026-12-10).
+  const saveStateRef = useRef(null);
+  saveStateRef.current = { key: restoreKey, trigWin, seedBucketMs };
+  useEffect(() => () => {
+    if (!buffersRef.current) return;
+    _liveChartStateSave(widget?.id, {
+      key: saveStateRef.current.key, buffers: buffersRef.current, lastSeen: lastSeenTsRef.current,
+      trigWin: saveStateRef.current.trigWin, trigRef: trigWinRef.current, seedBucketMs: saveStateRef.current.seedBucketMs,
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // CRITICAL: fetchWidgetRows is an inline async function the parent
   // recreates on every render. If we put it in any useEffect's dep
@@ -1496,7 +1539,7 @@ function LiveTagChart({
   // useMemo below also reads these; it executes after this block so
   // it's never in TDZ.
   const groupKey = String(cfg.query_group_interval || "none").toLowerCase();
-  const groupBucketMs = (() => {
+  const explicitGroupBucketMs = (() => {
     const map = {
       none: 0,
       "1s": 1000, "5s": 5000, "10s": 10000, "30s": 30000,
@@ -1508,24 +1551,41 @@ function LiveTagChart({
     // chart filled back up to one point per reading; and an explicit
     // "Aggregate every" (kept in bucket_interval for charts) was not read
     // here at all. Live rows now fold into the same bucket as the seed.
-    const explicit = (bucketSecondsFor(cfg) * 1000) || map[groupKey] || 0;
-    if (explicit > 0) return explicit;
-    return trigCfg && seedBucketMs > 0 ? seedBucketMs : 0;
+    return (bucketSecondsFor(cfg) * 1000) || map[groupKey] || 0;
   })();
+  // 2026-12-10: in a trigger window with no explicit grouping the chart groups
+  // live readings into the bucket its history was loaded with. The seed must
+  // NOT depend on that remembered bucket: setting it re-ran the seed - every
+  // trigger chart loaded its whole run twice (measured, old code too).
+  const groupBucketMs = explicitGroupBucketMs > 0
+    ? explicitGroupBucketMs
+    : (trigCfg && seedBucketMs > 0 ? seedBucketMs : 0);
   const reducerKey = String(cfg.bucket_aggregation || cfg.query_result_aggregation || "last").toLowerCase();
 
   useEffect(() => {
+    // 2026-12-10: a trigger chart waits for its window, then loads ONCE.
+    if (trigCfg && !trigResolved) return undefined;
     const fresh = new Map();
     const fresh2 = new Map();
     for (const s of seriesDefs) {
       fresh.set(s.id, new Map());
       fresh2.set(s.id, -Infinity);
     }
-    buffersRef.current = fresh;
-    lastSeenTsRef.current = fresh2;
-    setSeedReady(false);
-    setSeedError("");
-    setTick((t) => t + 1);
+    // 2026-12-10, reported at a customer: "never flick between loading,
+    // empty and real data". A reload used to clear the buffers first, so the
+    // chart went blank and showed "Loading" every time it refreshed its
+    // history. When the chart already shows data it keeps showing it; the new
+    // history is built aside and swapped in when it is complete. Only a chart
+    // that has never had data starts empty.
+    const prevBuffers = buffersRef.current;
+    const hadData = !!prevBuffers && Array.from(prevBuffers.values()).some((m) => m && m.size > 0);
+    if (!hadData) {
+      buffersRef.current = fresh;
+      lastSeenTsRef.current = fresh2;
+      setSeedReady(false);
+      setSeedError("");
+      setTick((t) => t + 1);
+    }
 
     const fetcher = fetchRowsRef.current;
     if (!seriesDefs.length || typeof fetcher !== "function") {
@@ -1579,7 +1639,7 @@ function LiveTagChart({
           bucketSeconds: trigBucket, bucketAgg: bucketAggFor(cfg),
         });
         if (cancelled) return;
-        const buf = buffersRef.current?.get(s.id);
+        const buf = fresh.get(s.id);
         if (!buf) return;
         let newest = -Infinity;
         for (const r of Array.isArray(rows) ? rows : []) {
@@ -1590,16 +1650,37 @@ function LiveTagChart({
           if (tsMs > newest) newest = tsMs;
         }
         if (newest > -Infinity) {
-          lastSeenTsRef.current?.set(s.id, newest);
+          fresh2.set(s.id, newest);
+          if (!hadData) lastSeenTsRef.current?.set(s.id, Math.max(newest, Number(lastSeenTsRef.current?.get(s.id) ?? -Infinity)));
         }
       } catch (err) {
         if (!cancelled) setSeedError(String(err?.message || err));
       }
     })).then(() => {
-      if (!cancelled) {
-        setSeedReady(true);
-        setTick((t) => t + 1);
+      if (cancelled) return;
+      if (hadData) {
+        // Swap in the new history, keeping every live reading that arrived
+        // after it (the stream kept writing into the old buffers meanwhile).
+        const live = buffersRef.current;
+        const seen = lastSeenTsRef.current;
+        for (const s of seriesDefs) {
+          const nb = fresh.get(s.id);
+          const ob = live && live.get(s.id);
+          let newest = Number(fresh2.get(s.id) ?? -Infinity);
+          if (ob && nb) {
+            for (const [ts, v] of ob) {
+              if (ts > newest) nb.set(ts, v);
+            }
+          }
+          const oldSeen = Number((seen && seen.get(s.id)) ?? -Infinity);
+          for (const ts of (nb ? nb.keys() : [])) if (ts > newest) newest = ts;
+          fresh2.set(s.id, Math.max(newest, oldSeen));
+        }
+        buffersRef.current = fresh;
+        lastSeenTsRef.current = fresh2;
       }
+      setSeedReady(true);
+      setTick((t) => t + 1);
     });
     return () => { cancelled = true; };
   // Re-seed when series identity, capacity, or grouping changes.
@@ -1609,7 +1690,7 @@ function LiveTagChart({
   // The fetcher is read from a ref so its unstable identity doesn't
   // restart the seed on every parent render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seriesKey, capacity, groupBucketMs, pollMs, trigCfg, trigWin?.start, trigWin?.end,
+  }, [seriesKey, capacity, explicitGroupBucketMs, pollMs, trigCfg, trigResolved, trigWin?.start, trigWin?.end,
       cfg?.bucket_interval, cfg?.bucket_custom_seconds, cfg?.bucket_aggregation]);
 
   // Ingest WS samples: append rows from dataLogView whose ts is strictly
@@ -1689,7 +1770,7 @@ function LiveTagChart({
     }
     let cancelled = false;
     const fetcher = fetchRowsRef.current;
-    if (typeof fetcher !== "function") return undefined;
+    if (typeof fetcher !== "function") { setTrigResolved(true); return undefined; }
     (async () => {
       // 2026-11-05: the "same tag" sentinel is not a tag; and 500 rows was
       // ~4 minutes at 0.5 s, so a run under way for longer than that was never
@@ -1709,7 +1790,8 @@ function LiveTagChart({
           for (const r of Array.isArray(rows) ? rows : []) got.push(r);
         } catch (_) { /* the live stream still drives the window */ }
       }
-      if (cancelled || !got.length) return;
+      if (cancelled) return;
+      if (!got.length) { setTrigResolved(true); return; }
       // 2026-11-16, measured: a run that started 12 min ago showed 1 min.
       // The live rows arrive first, and the first live "1" was taken as the
       // rising edge; the history then could not move the start back, since
@@ -1718,6 +1800,7 @@ function LiveTagChart({
       trigWinRef.current = { start: 0, end: 0, on: false, seen: -Infinity };
       const liveNow = Array.isArray(liveRowsRef.current) ? liveRowsRef.current : [];
       applyTriggerRows(got.concat(liveNow), trigCfg, trigWinRef, setTrigWin);
+      setTrigResolved(true);
     })();
     return () => { cancelled = true; };
   }, [trigCfg]);
@@ -2701,6 +2784,17 @@ function DashboardWidgetCardImpl({
   const cfgTimePreset = String(cfg?.query_time_filter_preset || "none");
   const cfgTimeFrom = String(cfg?.query_time_filter_from || "");
   const cfgTimeTo = String(cfg?.query_time_filter_to || "");
+  // 2026-12-10: computed ONCE, here, before the fetch effects. A chart drawn
+  // by LiveTagChart (a rolling count or a trigger window) loads its own data;
+  // the card's own primary and extra-series fetches ran for it anyway and
+  // were thrown away (measured: about half of a profile switch's 70
+  // requests). Same rule the render branch uses below.
+  const drawnByLiveChart = TREND_WINDOW_TYPES.includes(widgetType) && widgetType !== "stacked_trend" && !historicalMode
+    && ((String(cfg?.window_mode || "count") === "trigger" && !!String(cfg?.window_tag_name || "").trim())
+      || (cfgTimePreset === "none" && !cfgTimeFrom.trim() && !cfgTimeTo.trim()))
+    && !(Array.isArray(cfg?.series_extra) && cfg.series_extra.some((s) => String(s?.chart_type || "").toLowerCase() === "limit"))
+    && (bucketSecondsFor(cfg) <= 0
+      || (String(cfg?.window_mode || "count") === "trigger" && !!String(cfg?.window_tag_name || "").trim()));
   // 2026-11-05, reported at a customer: on every preset (15 min ... 6 h) a
   // 3-series chart showed "only the last few items". Every gateway interval
   // (0.5 s) each windowed series re-queried its WHOLE window - the extras
@@ -2778,6 +2872,7 @@ function DashboardWidgetCardImpl({
     // mode and picking a date range had ZERO effect on the chart —
     // the widget kept fetching its own "live tail" and the filter
     // bar above it lied. Now historical from/to wins when set.
+    if (drawnByLiveChart) return undefined;   // LiveTagChart loads its own rows (2026-12-10)
     let range = resolveTimeFilterRange(cfg);
     if (!range && !historicalMode && TREND_WINDOW_TYPES.includes(widgetType)) range = rollingBucketRange(cfg, cfgReadingsCount);
     if (historicalMode) {
@@ -3025,6 +3120,7 @@ function DashboardWidgetCardImpl({
       // No-op: polling re-fires deliberately don't cancel in-flight queries.
     };
   }, [
+    drawnByLiveChart,
     resolvedGatewayId,
     tagName,
     widgetType,
@@ -3476,6 +3572,7 @@ function DashboardWidgetCardImpl({
       setExtraSeriesServerRowsByDef({});
       return;
     }
+    if (drawnByLiveChart) return;              // LiveTagChart loads its own series (2026-12-10)
     const fetcher = fetchWidgetRowsRef.current;
     if (typeof fetcher !== "function") return;
     let cancelled = false;
@@ -3588,6 +3685,7 @@ function DashboardWidgetCardImpl({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    drawnByLiveChart,
     JSON.stringify(extraSeriesDefs.map((d) => `${d.gateway_id}::${d.tag_name}`)),
     windowQueryTick,
     cfg?.bucket_interval,
@@ -3614,15 +3712,10 @@ function DashboardWidgetCardImpl({
   // chart, so its extra series were never fetched - but a stacked trend
   // never renders the live chart (only line / area / bar do). Measured by
   // rendering the saved widgets with the old and the new code side by side.
-  const usesLiveChart = TREND_WINDOW_TYPES.includes(widgetType) && widgetType !== "stacked_trend" && !historicalMode
-    && ((String(cfg?.window_mode || "count") === "trigger" && !!String(cfg?.window_tag_name || "").trim())
-      || (cfgTimePreset === "none" && !cfgTimeFrom.trim() && !cfgTimeTo.trim()))
-    && !(Array.isArray(cfg?.series_extra) && cfg.series_extra.some((s) => String(s?.chart_type || "").toLowerCase() === "limit"))
-    // 2026-11-16: a trigger window keeps the live chart with an explicit
-    // "Aggregate every" too - the live chart buckets its own seed and tail;
-    // the windowed chart knows nothing of the run.
-    && (bucketSecondsFor(cfg) <= 0
-      || (String(cfg?.window_mode || "count") === "trigger" && !!String(cfg?.window_tag_name || "").trim()));
+  // 2026-11-16: a trigger window keeps the live chart with an explicit
+  // "Aggregate every" too - the live chart buckets its own seed and tail; the
+  // windowed chart knows nothing of the run. (Rule now computed once, above.)
+  const usesLiveChart = drawnByLiveChart;
   const extraSeriesRowsByDef = useMemo(() => {
     if (!extraSeriesDefs.length || usesLiveChart) return {};
     const liveRows = Array.isArray(dataLogView) ? dataLogView : [];

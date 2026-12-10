@@ -1261,30 +1261,52 @@ def get_historian_trigger_window(
         return False
 
     def _edge(gw, tg, op, val):
-        """Timestamp of the most recent False->True transition, or ""."""
+        """Timestamp of the most recent False->True transition, or "".
+
+        2026-12-10: the same rule - the last rising edge among the newest
+        `lookback` readings, a run longer than the lookback starting at its
+        oldest reading - but read NEWEST FIRST in chunks and stopped at the
+        first false reading older than a true one. It used to read and sort
+        all 20,000 readings on every call: 2.2 s average, 3.6 s max, measured
+        on a customer-shaped store; a test that started 2 h ago at 1 s now
+        reads about 7,200."""
         if not str(tg or "").strip():
             return ""
-        rows = app_store.get_historian_rows_range(
-            from_utc="", to_utc="", limit=max(100, min(int(lookback or 20000), 50000)),
-            offset=0, prefer_cloud_reads=False, gateway=gw, device="", tag=tg,
-            edge_id="",
-        ) or []
-        # Oldest -> newest, so a transition is row[i-1] False and row[i] True.
-        # 2026-11-04: the rows carry `ts`, not `ts_utc`. Reading the wrong key
-        # sorted blank stamps and returned "" for every edge, so no trigger
-        # window was EVER found and the dashboard fell back to its reading
-        # count - "nothing was working". Both keys are read now.
         _stamp = lambda r: str(r.get("ts_utc") or r.get("ts") or "")  # noqa: E731
-        rows = sorted(rows, key=_stamp)
-        last_true_start = ""
-        prev = False
-        for r in rows:
-            now_true = _holds(r, op, val)
-            if now_true and not prev:
-                last_true_start = _stamp(r)
-            prev = now_true
-        return last_true_start
+        total = max(100, min(int(lookback or 20000), 50000))
+        chunk = 2000
+        run_oldest_true = ""
+        seen = 0
+        while seen < total:
+            rows = app_store.get_historian_rows_range(
+                from_utc="", to_utc="", limit=min(chunk, total - seen),
+                offset=seen, prefer_cloud_reads=False, gateway=gw, device="", tag=tg,
+                edge_id="",
+            ) or []
+            if not rows:
+                break
+            # Newest -> oldest. 2026-11-04: the rows carry `ts`, not `ts_utc`;
+            # both keys are read.
+            rows = sorted(rows, key=_stamp, reverse=True)
+            for r in rows:
+                if _holds(r, op, val):
+                    run_oldest_true = _stamp(r)
+                elif run_oldest_true:
+                    return run_oldest_true      # the reading before the run was false
+            seen += len(rows)
+            if len(rows) < min(chunk, total - seen + len(rows)):
+                break
+        # The run reaches the end of the lookback (or of the data): it starts
+        # at its oldest reading, as before. No true reading at all: "".
+        return run_oldest_true
 
+    # 2026-12-10: several charts of a profile usually share ONE trigger; the
+    # same question within 2 s gets the same answer instead of another read.
+    _tw_key = (str(get_current_tenant() or ""), gateway, tag, operator, value,
+               stop_gateway, stop_tag, stop_operator, stop_value, int(lookback or 0))
+    _tw_hit = _TRIGGER_WINDOW_CACHE.get(_tw_key)
+    if _tw_hit and (_time_rs.monotonic() - _tw_hit[0]) < _TRIGGER_WINDOW_TTL_S:
+        return dict(_tw_hit[1])
     start_at = _edge(gateway, tag, operator, value)
     stop_at = ""
     if str(stop_tag or "").strip() and start_at:
@@ -1303,8 +1325,83 @@ def get_historian_trigger_window(
                 stop_at = str(r.get("ts_utc") or r.get("ts") or "")
                 break
             prev = now_true
-    return {"ok": True, "found": bool(start_at), "from_utc": start_at,
-            "to_utc": stop_at}
+    _tw_out = {"ok": True, "found": bool(start_at), "from_utc": start_at,
+               "to_utc": stop_at}
+    if len(_TRIGGER_WINDOW_CACHE) > 256:
+        _TRIGGER_WINDOW_CACHE.clear()
+    _TRIGGER_WINDOW_CACHE[_tw_key] = (_time_rs.monotonic(), dict(_tw_out))
+    return _tw_out
+
+
+_TRIGGER_WINDOW_CACHE: dict = {}
+_TRIGGER_WINDOW_TTL_S = 2.0
+
+# ---------------------------------------------------------------- batch
+# 2026-12-10, measured on a customer-shaped store: one dashboard profile
+# switch sent 70 requests (27 MB) through the page's 4-at-a-time gate; the
+# last chart drew after 5.7 s on a fast PC, much longer at the customer.
+# The page now sends the requests it would have sent - unchanged - as ONE
+# batch. Each item runs the SAME route function the single GET runs, with
+# the caller's own request (tenant, scope, remote rules identical), holding
+# one read slot for the whole batch. Nothing new is computed here.
+_BATCH_ROUTES: dict = {}
+_BATCH_MAX_ITEMS = 60
+
+
+def _batch_kwargs(fn, params: dict) -> dict:
+    import inspect as _inspect
+    out: dict = {}
+    sig = _inspect.signature(fn)
+    for name, prm in sig.parameters.items():
+        if name == "request" or name not in params:
+            continue
+        raw = params.get(name)
+        ann = prm.annotation
+        try:
+            if ann is int or (isinstance(prm.default, int) and not isinstance(prm.default, bool)):
+                out[name] = int(float(raw))
+            else:
+                out[name] = "" if raw is None else str(raw)
+        except Exception:
+            out[name] = prm.default
+    return out
+
+
+@router.post("/historian/batch", dependencies=[_Depends_rs(_historian_read_slot)])
+def historian_batch(request: Request, payload: Dict[str, Any]) -> dict:
+    if not _BATCH_ROUTES:
+        _BATCH_ROUTES.update({
+            "range": get_historian_range,
+            "agg": get_historian_agg,
+            "trigger-window": get_historian_trigger_window,
+            "stats": get_historian_stats,
+        })
+    items = payload.get("requests") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise _HTTPException_rs(status_code=400, detail="requests must be a list")
+    results: Dict[str, Any] = {}
+    for item in items[:_BATCH_MAX_ITEMS]:
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("id") or "")
+        fn = _BATCH_ROUTES.get(str(item.get("path") or ""))
+        if not rid:
+            continue
+        if fn is None:
+            results[rid] = {"status": 404, "detail": "unknown path"}
+            continue
+        try:
+            body = fn(request, **_batch_kwargs(fn, item.get("params") if isinstance(item.get("params"), dict) else {}))
+            results[rid] = {"status": 200, "body": body}
+        except _HTTPException_rs as exc:
+            results[rid] = {"status": int(exc.status_code), "detail": str(exc.detail)}
+        except Exception as exc:  # noqa: BLE001 - one bad item must not sink the batch
+            results[rid] = {"status": 500, "detail": f"{type(exc).__name__}: {exc}"}
+    if len(items) > _BATCH_MAX_ITEMS:
+        for item in items[_BATCH_MAX_ITEMS:]:
+            if isinstance(item, dict) and item.get("id"):
+                results[str(item["id"])] = {"status": 413, "detail": "batch too large - send again"}
+    return {"ok": True, "results": results}
 
 
 @router.get("/historian/agg", dependencies=[_Depends_rs(_historian_read_slot)])
