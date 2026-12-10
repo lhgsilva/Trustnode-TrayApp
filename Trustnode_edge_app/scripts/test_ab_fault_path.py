@@ -410,6 +410,64 @@ def main() -> int:
         except Exception:                          # noqa: BLE001
             freed = False
         check("  closing one frees a slot", freed)
+        # -------------------------------------------- 11: a watchdog restart releases the budget
+        # 2026-12-10, measured on the dev edge: 11:43-16:48 UTC no data at all.
+        # Each watchdog restart dropped the worker's sessions without telling
+        # the budget; after a few the budget read "8 sessions already open"
+        # and refused every read until the app was restarted.
+        print("\nthe watchdog restarts a worker: its sessions leave the budget with it")
+        import asyncio as _aio
+        plc_manager.ab_session_budget_reset()
+        reset_fakes(tags=RIG1_TAGS, info=RIG1_INFO)
+        mgr = plc_manager.PLCManager.__new__(plc_manager.PLCManager)
+        mgr.workers = {}
+        mgr._watchdog_burst_threshold = 99
+        mgr._watchdog_burst_window_s = 300.0
+        mgr._restart_cooldown_s = 300.0
+        mgr._restart_history = {}
+        mgr._record_restart_attempt = lambda gid: True
+        mgr._broadcast = lambda *a, **k: None
+        wk = make_worker(["Trustnode.Status"])
+        wk.running = True
+        mgr.workers["gw-rig1"] = wk
+        real_create_task = plc_manager.asyncio.create_task
+        plc_manager.asyncio.create_task = lambda coro, *a, **k: (coro.close(), None)[1]
+        held = []
+        try:
+            for n in range(6):
+                clock["now"] = 7000.0 + n * 40
+                wk._ensure_ab_pycomm3_client("192.168.0.1", FakeLogix)       # the worker holds a session
+                _aio.run(mgr._restart_worker_due_to_stall("gw-rig1", 31.0))     # the watchdog drops it
+                held.append(int(plc_manager._ab_sessions_open.get("192.168.0.1", 0)))
+        finally:
+            plc_manager.asyncio.create_task = real_create_task
+        check("after six watchdog restarts the budget holds no phantom sessions",
+              max(held) == 0, "open count after each restart: %s" % held)
+        clock["now"] += 60
+        try:
+            wk._ensure_ab_pycomm3_client("192.168.0.1", FakeLogix)
+            reopened = True
+        except Exception as exc:                   # noqa: BLE001
+            reopened = str(exc)
+        check("  and the gateway can open its session again", reopened is True, reopened)
+        plc_manager.ab_session_budget_reset()
+
+        print("\nthe watchdog restarts a loop that is STUCK, not one that iterates and fails")
+        wk2 = make_worker(["Trustnode.Status"])
+        wk2.running = True
+        real_mono = plc_manager.time.monotonic
+        now_m = real_mono()
+        wk2._last_progress_mono = now_m - 600      # no successful read for 10 min (controller down)
+        wk2._last_loop_mono = now_m - 1            # but the loop iterated a second ago
+        check("a worker failing cleanly against a down controller is reported as not collecting",
+              wk2.is_stalled()[0] is True)
+        check("  but it is NOT hung, so the watchdog leaves it to its own backoff", wk2.is_hung()[0] is False)
+        wk2._last_loop_mono = now_m - 600
+        check("a loop that stopped iterating IS hung", wk2.is_hung()[0] is True)
+        pm_src = io.open(os.path.join(ROOT, "backend", "app", "services", "plc_manager.py"), encoding="utf-8").read()
+        wl = pm_src.find("async def _watchdog_loop")
+        check("  and the watchdog decides on is_hung", "is_hung" in pm_src[wl:wl + 2500])
+
         check("discovery goes through the same gate",
               "ab_session_attempt(path, \"discovery\")" in
               io.open(os.path.join(ROOT, "backend", "app", "routers", "plc.py"), encoding="utf-8").read())

@@ -1054,3 +1054,88 @@ Gate on the running build (2026-12-09, round 3): 152 source checks, delivery
   copied over by hand.
 Gate on the running build (2026-12-09, round 4): 152 source checks, delivery
 196.2%, cadence max 0.7 s, holes 0, freshness p95 0.51 s.
+
+### 2026-12-10: four faults the owner hit on the live portal and Lite
+
+- **A login name is matched without regard to case.** The owner typed the
+  master's login name in lower case and got 401; `_cp_user_by_identifier`
+  now tries an exact match, then a case-insensitive one, then the login
+  e-mail, then the recovery e-mail.
+- **Change password on the portal asks Supabase.** `/change-password`
+  checked the current password against the row's hash, which on the portal
+  is random on purpose - so it always answered `current_password_incorrect`.
+  In portal mode it now goes to `_portal_change_password`: Supabase checks
+  the current password (a code session is not asked for one), takes the new
+  one under the recovery e-mail, and the row gets a fresh random hash.
+- **The cloud Lite page signs in by login name.** It sent what was typed
+  straight to Supabase as an e-mail, so only the recovery e-mail could ever
+  work. `/api/auth/lite-session` (portal only, public, same rate limit and
+  lockout as /login) resolves the account, runs the Supabase password grant
+  with the recovery e-mail and returns the session Supabase minted; the page
+  adopts it with `setSession`. The reply never names the e-mail. The
+  one-time code on Lite still needs the recovery e-mail typed, since
+  Supabase sends and checks it.
+- **The cloud Lite bundle is a committed artefact.** The live page still
+  said "Email me a magic link" after the code-login change shipped, because
+  `web_cloud_readonly/lite/` is built by `scripts/build_lite_cloud_bundle.py`
+  and committed - the push deployed the old copy. Rebuild it whenever
+  `backend/static/lite_view/` changes; the guard checks the committed copy.
+- The portal's Users table has "Login e-mail" and "Recovery e-mail" columns.
+  Supabase Auth sends a code only to the one address its account holds (the
+  recovery e-mail); a code to the login e-mail as well would need a second
+  identity or our own mailer.
+
+## 18. Collection that never needs a person, and a window that comes back — 2026-12-10
+
+Two reports from existing installations: "after a few hours the window is
+black and the app must be restarted", and "collection and the dashboard
+skip seconds; historian and charts must match". Measured on the dev edge
+against the real L33ER, and each cause guarded.
+
+- **My session budget plus the watchdog stopped collection for five hours.**
+  2026-12-09 11:43-16:48 UTC: 545 rows in the 12:00 hour instead of 7,200,
+  none 13:00-16:00. The controller hung reads; the watchdog restarted the
+  worker on "no successful read for 30 s"; its step 3 nulled the clients
+  without `ab_session_closed`, so the budget counted phantom sessions ("8
+  sessions already open") and refused every read until the app restarted -
+  253 restarts. Now step 3 releases the count, and the watchdog decides on
+  `is_hung()` (the run loop stopped iterating; `_last_loop_mono` is stamped
+  every iteration, failed or not), not `is_stalled()`, which still drives
+  the operator's "not collecting" status. A worker failing cleanly against a
+  down controller is left to its own backoff. Guard: test_ab_fault_path.py
+  section 11 (old code: phantom count 1,2,3,4,5,6 after six restarts).
+  **Any counter that a worker increments must be released on EVERY path that
+  discards the worker** - the watchdog's teardown is one of them.
+- **The dashboard dropped a slow gateway's live rows.**
+  `mergeHistorianRowsStable` threw away a whole batch more than 1.5 s older
+  than the newest row of ANY gateway. An Allen-Bradley read stamps rows at its
+  start, so beside a faster gateway 176 of 323 cycles reached the chart while
+  the historian kept all of them. Removed; order per gateway::tag stays.
+  Guard: test_dashboard_merge_keeps_slow_gateway.mjs. A replay of the live
+  path must model each gateway reading SEQUENTIALLY - a replay that lets one
+  worker's batches arrive out of order blames the wrong rule (it did, here).
+- **The desktop shell had no handler for its page or graphics process
+  dying.** Electron leaves a black window and logs nothing. `attachWindowRecovery`
+  in desktop/main.js: page gone -> logged and reloaded (3 in 10 min, then a
+  self-retrying recovery page); frozen 60 s -> restarted; graphics process
+  gone -> repaint, twice in 10 min -> the next launch uses software
+  rendering; repaint on resume, unlock and display change; `[window] metrics`
+  (page/gpu/shell memory and CPU) every 10 minutes. Collection runs in
+  trustnode-service.exe and never depended on the window. Guard:
+  test_desktop_boot_scenarios.py S5 kills the MAIN window's page process on
+  the built shell (the fake backend has no connection check: press the
+  splash's Skip first, or the test kills the splash).
+- **Validate on the real controller, beside the gate.** Scratchpad
+  `core_monitor.py`: process memory/CPU every 30 s, the log census (read
+  errors, timeouts, reconnects, budget refusals, watchdog restarts, window
+  events), historian completeness per tag against the interval. The store
+  writes `ts_utc` with a SPACE (`2026-12-10 11:14:23.012`) - a comparison
+  with an ISO "T" string matches nothing and reads as an outage.
+- test_report_chart_window.py flaked twice in the gate: its fixture ends at
+  `now` but the check measured against the fetch time. Fixed in the test.
+
+Results on the real L33ER, 10 minutes, 10:27 UTC build: gate PASS, delivery
+197.0%, cadence max 0.6 s, holes 0, chart-feed p95 26 ms; every tag 1,200 of
+1,200 rows at 0.5 s, longest step 0.56 s, including across a page-process
+kill (reloaded in seconds); 0 read errors, 0 watchdog restarts, 0 budget
+refusals; page memory 102-110 MB, service 205 MB flat.

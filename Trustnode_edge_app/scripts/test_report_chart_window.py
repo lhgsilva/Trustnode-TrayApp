@@ -90,7 +90,14 @@ def main() -> int:
     check("  every value is a real reading (Flow is whole numbers - an average would not be)",
           all(p[1] == int(p[1]) for p in flow))
     w0, w1 = (ep(x) for x in s1["_window_used"])
-    check("  and the readings span the window", ep(flow[0][0]) - w0 < 2 and w1 - ep(flow[-1][0]) < 3)
+    # 2026-12-10: measured against the last reading that EXISTS (written at
+    # `now`), not against the moment the window was fetched. Inserting the
+    # fixture can take longer than 3 s under load (the gate right after a
+    # build), and the window's end moves with the clock - the check failed
+    # twice in a row in the gate and 1 in 3 alone with every reading present.
+    check("  and the readings span the window",
+          ep(flow[0][0]) - w0 < 2 and now.timestamp() - ep(flow[-1][0]) < 3 and w1 >= now.timestamp() - 1,
+          (ep(flow[0][0]) - w0, now.timestamp() - ep(flow[-1][0]), w1 - now.timestamp()))
     s6 = sec("6h")
     s6["_fetch_mode"] = "window_peaks"
     meta, al = rr._fetch_multi_series(s6)

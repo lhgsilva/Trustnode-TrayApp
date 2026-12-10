@@ -262,6 +262,93 @@ def s4_stale(offset: int, state_dir: Path):
     return []  # body runs before launch, see main()
 
 
+def _app_children(kind: str) -> list:
+    """TrustNode.exe child processes of one Chromium type ('renderer', 'gpu-process')."""
+    import psutil
+    out = []
+    for p in psutil.process_iter(["name", "cmdline"]):
+        try:
+            if str(p.info.get("name") or "").lower() != "trustnode.exe":
+                continue
+            cmd = " ".join(p.info.get("cmdline") or [])
+            if f"--type={kind}" in cmd and "--extension-process" not in cmd:
+                out.append(p)
+        except Exception:
+            continue
+    return out
+
+
+def s5_window_recovers(offset: int, state_dir: Path):
+    """2026-12-10, reported from existing installations: after a few hours the
+    window was black and the app had to be restarted. The shell had no handler
+    for its page or graphics process going away. Kill each and require that
+    the shell says so and the window comes back by itself."""
+    gpu_marker = Path(os.environ.get("APPDATA", "")) / "trustnode-edge-desktop" / "gpu-unsafe"
+    marker_before = gpu_marker.exists()
+    healthy = wait_log(offset, "Backend health OK", 60)
+    # The fake backend has no connection check, so the splash asks the
+    # operator; skip it as an operator would, then wait for the MAIN window
+    # (killing the splash's page process proves nothing).
+    if wait_prompt(30):
+        click("btnSkip")
+    shown = False
+    end = time.monotonic() + 40
+    import urllib.request
+    while time.monotonic() < end and not shown:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{CDP_PORT}/json", timeout=3) as r:
+                targets = json.loads(r.read() or b"[]")
+            shown = any(t.get("type") == "page" and "index.html" in str(t.get("url") or "") for t in targets)
+        except Exception:
+            pass
+        if not shown:
+            time.sleep(1)
+    shown = healthy and shown
+    time.sleep(6)                                   # the splash closes after the main window paints
+    pages = _app_children("renderer")
+    for p in pages:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    gone = wait_log(offset, "[window] page process gone", 20)
+    reload_said = wait_log(offset, "[window] page process", 5) and wait_log(offset, "reloading the page", 5)
+    time.sleep(6)
+    pages_after = _app_children("renderer")
+    still_up = bool(running("TrustNode.exe"))
+
+    gpus = _app_children("gpu-process")
+    gpu_checks = []
+    if gpus:
+        for p in gpus[:1]:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        gpu_logged = wait_log(offset, "GPU process gone", 20)
+        repainted = wait_log(offset, "[window] repaint", 15)
+        gpu_checks = [
+            ("the graphics process loss is logged", gpu_logged),
+            ("  and the window is repainted", repainted),
+            ("  one loss does not switch the next launch to software rendering",
+             gpu_marker.exists() == marker_before),
+        ]
+    else:
+        gpu_checks = [("(no graphics process on this machine - software rendering; GPU step skipped)", True)]
+    if gpu_marker.exists() and not marker_before:
+        try:
+            gpu_marker.unlink()                      # never leave this test's marker behind
+        except Exception:
+            pass
+    return [
+        ("the main window came up", shown and bool(pages)),
+        ("killing the page process is logged with its reason", gone),
+        ("  and the shell says it reloads the page", reload_said),
+        ("  a page process is running again", bool(pages_after)),
+        ("  and the app itself never went down", still_up),
+    ] + gpu_checks
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(errors="replace")
@@ -274,6 +361,12 @@ def main() -> int:
         print("TrustNode is running - close it first (this test must not run beside a live app).")
         return 2
     results = []
+    if os.environ.get("TN_ONLY_S5") == "1":
+        results += scenario("S5 the window recovers when its page or graphics process dies", "slow", 2, s5_window_recovers)
+        ok = all(v for _, v in results)
+        print()
+        print("RESULT: " + ("PASS" if ok else "FAIL"))
+        return 0 if ok else 1
     results += scenario("S1 slow database open", "slow", 50, s1_slow)
     results += scenario("S2 backend dies during boot", "die-once", 2, s2_dies)
     results += scenario("S3 open the app while still starting", "slow", 75, s3_open_now)
@@ -296,6 +389,7 @@ def main() -> int:
     results += scenario("S4 leftover service from an earlier run", "slow", 2, s4)
     if stale.poll() is None:
         stale.kill()
+    results += scenario("S5 the window recovers when its page or graphics process dies", "slow", 2, s5_window_recovers)
 
     ok = all(v for _, v in results)
     print("\nRESULT:", "PASS" if ok else "FAIL")

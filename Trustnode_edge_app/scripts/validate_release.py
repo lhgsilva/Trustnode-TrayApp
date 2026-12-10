@@ -550,6 +550,7 @@ SOURCE_CHECKS = [
     ("configuration lives in its own file", "test_config_store_split.py"),
     ("the portal master can always be recovered", "test_master_recovery_flow.py"),
     ("the portal is Supabase-only; an edge's cloud needs a database and a licence", "test_portal_supabase_only.py"),
+    ("a slow gateway's live rows reach the dashboard", "test_dashboard_merge_keeps_slow_gateway.mjs"),
     # 2026-10-20 storage work: the archive that let 7.8 GB of legacy files
     # go without losing the 10.6M readings only they still held; the four
     # retention dials that were declared and read by nothing; and the

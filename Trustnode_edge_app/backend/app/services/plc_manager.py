@@ -526,6 +526,7 @@ class GatewayWorker:
         # True forever in that case and the UI showed "RUNNING but no
         # data" — the failure mode observed 2026-06-22.
         self._last_progress_mono: float = 0.0
+        self._last_loop_mono: float = 0.0
         # Stall threshold: max(3 × interval_ms, 30 s). Computed per
         # cycle from the live config.
         self._stall_threshold_s: float = 30.0
@@ -745,6 +746,27 @@ class GatewayWorker:
         threshold = max(5.0, float(self._stall_threshold_s or 30.0))
         return (idle > threshold, idle)
 
+    def is_hung(self) -> tuple[bool, float]:
+        """(hung, seconds) - the RUN LOOP stopped iterating.
+
+        2026-12-10, measured on the dev edge: the watchdog restarted on
+        is_stalled() ("no successful read for 30 s"), so a worker cleanly
+        failing against a controller that was down - logging the fault every
+        cycle and backing off - was torn down 253 times in four hours. Every
+        restart reset its backoff and reopened connections, the connection
+        budget filled, and the gateway never got back to a normal read. A
+        restart helps only a loop that is stuck; a worker that iterates and
+        fails is doing its job. is_stalled() still drives the status the
+        operator sees ("not collecting")."""
+        if not self.running:
+            return (False, 0.0)
+        last = self._last_loop_mono or 0.0
+        if last <= 0.0:
+            return self.is_stalled()
+        idle = time.monotonic() - last
+        threshold = max(5.0, float(self._stall_threshold_s or 30.0))
+        return (idle > threshold, idle)
+
     def get_status(self) -> GatewayStatus:
         # Compute a "healthy-running" flag from the liveness counter so
         # the UI never sees the contradiction "running=True but no fresh
@@ -917,6 +939,10 @@ class GatewayWorker:
         # original direct asyncio.to_thread call.
         while self.running:
             cycle_started = time.monotonic()
+            # 2026-12-10: the loop is ALIVE while it iterates - a failed read,
+            # a backoff wait or a paused gateway included. The watchdog
+            # restarts only a loop that stopped iterating (see is_hung).
+            self._last_loop_mono = cycle_started
             try:
                 # Operator 2026-06-20: matches the 0.0.0.1000 reference exactly.
                 # The earlier wait_for wrapper added during L3b had two effects
@@ -5875,6 +5901,21 @@ class PLCManager:
         _shutdown_socket("opc", w._opc_client)
 
         # 3. Null the client references.
+        #
+        # 2026-12-10, measured on the dev edge: this step dropped the
+        # worker's sessions without telling the connection budget. After a
+        # few restarts the budget believed "8 sessions already open" while
+        # none were, refused every read from 12:20 to 16:48, and only an app
+        # restart cleared it. The sockets were shut in step 2; release their
+        # count here, before the references go.
+        try:
+            if w._ab_pycomm3_client is not None:
+                ab_session_closed(w._ab_pycomm3_path or w.config.plc_ip or "")
+            if w._ab_pylogix_client is not None:
+                ab_session_closed(w._ab_pylogix_ip or w.config.plc_ip or "")
+            _trace("3.budget_released")
+        except Exception as exc:
+            _trace(f"3.budget_release.exc={type(exc).__name__}:{exc}")
         _trace("3.null_refs.begin")
         try:
             w._ab_pycomm3_client = None
@@ -5949,6 +5990,7 @@ class PLCManager:
         w._last_restart_utc = datetime.now(timezone.utc).isoformat()
         w.running = True
         w._last_progress_mono = time.monotonic()
+        w._last_loop_mono = time.monotonic()
         try:
             # V2 engine: restart = stop + start a fresh reader thread. The
             # asyncio-task spawn below is the V1 path only.
@@ -5992,7 +6034,11 @@ class PLCManager:
                     # 1. Stall scan over running workers.
                     for gid, w in list(self.workers.items()):
                         try:
-                            stalled, idle = w.is_stalled()
+                            # 2026-12-10: restart a loop that is STUCK, not one
+                            # that iterates and fails (see is_hung). The V2
+                            # reader has no loop stamp and keeps is_stalled.
+                            _hung_fn = getattr(w, "is_hung", None)
+                            stalled, idle = _hung_fn() if callable(_hung_fn) else w.is_stalled()
                             if stalled:
                                 await self._restart_worker_due_to_stall(gid, idle)
                         except Exception:

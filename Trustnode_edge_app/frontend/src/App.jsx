@@ -1436,9 +1436,16 @@ function mergeHistorianRowsStable(incomingRows, prevRows, limit = 5000, options 
     const ms = rowTsMs(r);
     return Number.isFinite(ms) && ms > max ? ms : max;
   }, -1);
-  if (!allowBackfill && newestPrevMs > 0 && newestIncomingMs > 0 && newestIncomingMs < newestPrevMs - 1500) {
-    return prev;
-  }
+  // 2026-12-10: removed the "drop the whole batch when its newest row is
+  // more than 1.5 s older than the newest row held" rule. "Newest held" was
+  // across ALL gateways and tags, so a gateway whose read takes longer than
+  // another's (an Allen-Bradley read stamps its rows at the START of a read
+  // that took 0.3-3.4 s at a customer) had its batches silently thrown away:
+  // replaying this function with two gateways, 263 of 600 of the slow one's
+  // cycles reached the chart while the historian kept all 600. Time order
+  // is already kept PER gateway::tag by the filter above, which is all the
+  // rule was for. (newestIncomingMs/newestPrevMs are no longer needed.)
+  void newestIncomingMs; void newestPrevMs;
   const merged = [];
   const seen = new Set();
   const combined = [...filteredIncoming, ...prev];

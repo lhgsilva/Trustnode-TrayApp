@@ -1623,6 +1623,160 @@ function closeSplash() {
   splashWindow = null;
 }
 
+// ---------------------------------------------------------------- window recovery
+// 2026-12-10, reported from existing installations: "after a few hours the
+// app window is black and the app has to be restarted". The shell had NO
+// handler for its page process or its graphics process going away - Electron
+// then leaves a black window and nothing logs or recovers it (Windows had no
+// crash record either). Remote Desktop disconnects and sleeping screens are a
+// common way to lose the graphics process. Collection runs in the service
+// process and is not affected; only the window was. Now:
+//   - page process gone  -> logged, page reloaded after 2 s (3 times in 10 min
+//                           at most, then a recovery page that retries itself)
+//   - page frozen 60 s   -> logged, page process restarted (and reloaded)
+//   - graphics process gone -> logged, window repainted; twice in 10 min means
+//                           the next launch uses software rendering (the
+//                           existing gpu-unsafe marker)
+//   - resume / unlock / display change -> repaint
+//   - every 10 min       -> one line with the page's memory and CPU, so a
+//                           slow leak shows up in backend.log
+const _winRecovery = { reloads: [], gpuGone: [], frozenTimer: null, lastAppUrl: "", hooked: false, metricsTimer: null };
+const RECOVERY_RETRY_MS = 60 * 1000;
+
+function _countRecent(list, windowMs) {
+  const now = Date.now();
+  while (list.length && now - list[0] > windowMs) list.shift();
+  return list.length;
+}
+
+function _recoveryPageHtml() {
+  return `<html><body style="font-family:Segoe UI;padding:32px;background:#101216;color:#e5e7eb">
+    <h2>The TrustNode window stopped and is restarting</h2>
+    <p>Data collection is not affected - it runs in the TrustNode service.</p>
+    <p>The window will try again in ${Math.round(RECOVERY_RETRY_MS / 1000)} seconds. The reason is in backend.log ("[window]").</p>
+  </body></html>`;
+}
+
+function attachWindowRecovery(win) {
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+
+  wc.on("did-finish-load", () => {
+    try {
+      const url = wc.getURL();
+      if (url && !url.startsWith("data:")) _winRecovery.lastAppUrl = url;
+    } catch (_) {}
+  });
+
+  const reloadPage = (why) => {
+    if (!win || win.isDestroyed() || app.isQuiting) return;
+    _winRecovery.reloads.push(Date.now());
+    if (_countRecent(_winRecovery.reloads, 10 * 60 * 1000) > 3) {
+      logBackend(`[window] ${why} - reloaded 3 times in 10 min; showing the recovery page, retrying in ${RECOVERY_RETRY_MS / 1000}s`);
+      try { wc.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(_recoveryPageHtml())); } catch (_) {}
+      setTimeout(() => {
+        if (!win || win.isDestroyed() || app.isQuiting) return;
+        _winRecovery.reloads.length = 0;
+        try {
+          if (_winRecovery.lastAppUrl) wc.loadURL(_winRecovery.lastAppUrl); else wc.reload();
+          logBackend("[window] recovery page: retrying the app page");
+        } catch (err) {
+          logBackend(`[window] retry failed: ${err && err.message || err}`);
+        }
+      }, RECOVERY_RETRY_MS);
+      return;
+    }
+    logBackend(`[window] ${why} - reloading the page in 2 s (collection continues in the service)`);
+    setTimeout(() => {
+      if (!win || win.isDestroyed() || app.isQuiting) return;
+      try {
+        if (_winRecovery.lastAppUrl) wc.loadURL(_winRecovery.lastAppUrl); else wc.reload();
+      } catch (err) {
+        logBackend(`[window] reload failed: ${err && err.message || err}`);
+      }
+    }, 2000);
+  };
+
+  wc.on("render-process-gone", (_event, details) => {
+    const reason = String((details && details.reason) || "unknown");
+    const code = details && details.exitCode;
+    logBackend(`[window] page process gone: reason=${reason} exitCode=${code}`);
+    if (reason === "clean-exit" || app.isQuiting) return;
+    reloadPage(`page process ${reason}`);
+  });
+
+  wc.on("unresponsive", () => {
+    logBackend("[window] page unresponsive");
+    if (_winRecovery.frozenTimer) return;
+    _winRecovery.frozenTimer = setTimeout(() => {
+      _winRecovery.frozenTimer = null;
+      if (!win || win.isDestroyed() || app.isQuiting) return;
+      logBackend("[window] page unresponsive for 60 s - restarting the page process");
+      try { wc.forcefullyCrashRenderer(); } catch (_) { reloadPage("page frozen"); }
+    }, 60 * 1000);
+  });
+  wc.on("responsive", () => {
+    if (_winRecovery.frozenTimer) {
+      clearTimeout(_winRecovery.frozenTimer);
+      _winRecovery.frozenTimer = null;
+      logBackend("[window] page responsive again");
+    }
+  });
+
+  if (_winRecovery.hooked) return;
+  _winRecovery.hooked = true;
+
+  const repaint = (why) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.invalidate();
+        logBackend(`[window] repaint (${why})`);
+      }
+    } catch (_) {}
+  };
+
+  app.on("child-process-gone", (_event, details) => {
+    const type = String((details && details.type) || "");
+    const reason = String((details && details.reason) || "unknown");
+    logBackend(`[window] ${type || "child"} process gone: reason=${reason} exitCode=${details && details.exitCode}`);
+    if (type !== "GPU" || app.isQuiting) return;
+    _winRecovery.gpuGone.push(Date.now());
+    if (_countRecent(_winRecovery.gpuGone, 10 * 60 * 1000) >= 2) {
+      try {
+        fs.writeFileSync(GPU_UNSAFE_MARKER, new Date().toISOString());
+        logBackend("[window] graphics process lost twice in 10 min - the next launch uses software rendering");
+      } catch (_) {}
+    }
+    setTimeout(() => repaint("graphics process restarted"), 1500);
+  });
+
+  try {
+    const { powerMonitor, screen } = electron;
+    powerMonitor.on("resume", () => setTimeout(() => repaint("resume"), 1500));
+    powerMonitor.on("unlock-screen", () => setTimeout(() => repaint("unlock"), 1500));
+    screen.on("display-metrics-changed", () => setTimeout(() => repaint("display changed"), 500));
+    screen.on("display-added", () => setTimeout(() => repaint("display added"), 500));
+  } catch (err) {
+    logBackend(`[window] could not watch power/display events: ${err && err.message || err}`);
+  }
+
+  _winRecovery.metricsTimer = setInterval(() => {
+    try {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const pagePid = mainWindow.webContents.getOSProcessId();
+      const parts = [];
+      for (const m of app.getAppMetrics()) {
+        const label = m.pid === pagePid ? "page" : (m.type === "GPU" ? "gpu" : (m.type === "Browser" ? "shell" : null));
+        if (!label) continue;
+        const mb = Math.round(((m.memory && m.memory.workingSetSize) || 0) / 1024);
+        const cpu = m.cpu ? Math.round(m.cpu.percentCPUUsage * 10) / 10 : 0;
+        parts.push(`${label}=${mb}MB/${cpu}%`);
+      }
+      logBackend(`[window] metrics ${parts.join(" ")}`);
+    } catch (_) {}
+  }, 10 * 60 * 1000);
+}
+
 function createWindow() {
   const windowIconPath = app.isPackaged
     ? path.join(process.resourcesPath, "trustnode_logo.ico")
@@ -1705,6 +1859,8 @@ function createWindow() {
   } else {
     loadLocalUi();
   }
+
+  attachWindowRecovery(mainWindow);
 
   mainWindow.once("ready-to-show", () => {
     mainWindowShown = true;
