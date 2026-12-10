@@ -1685,6 +1685,7 @@ PUBLIC_PATHS = {
     "/api/auth/code-readiness",
     "/api/auth/login-code/request",
     "/api/auth/login-code/verify",
+    "/api/auth/lite-session",
     "/api/auth/reset-password/code",
     "/api/auth/reset-password",
     # 2026-08-25: a locked-out edge must be recoverable BY SOMEONE AT THE

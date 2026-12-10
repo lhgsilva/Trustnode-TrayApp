@@ -2756,25 +2756,25 @@ body {
 
 .cp-users-table .thead,
 .cp-users-table .trow {
-  /* 8 columns: select / username / company / role / email / status / MFA / actions
+  /* 9 columns: select / username / company / role / login e-mail / recovery e-mail / status / MFA / actions
      Actions column wide enough for 3 buttons (Edit, Reset Temp, Delete). */
-  grid-template-columns: 40px 1.1fr .9fr .7fr 1.2fr .6fr .45fr 180px;
+  grid-template-columns: 40px 1.1fr .9fr .7fr 1.1fr 1.1fr .6fr .45fr 180px;
 }
 .cp-users-table.with-tenant .thead,
 .cp-users-table.with-tenant .trow {
   /* 9 columns when master-admin view shows the Tenant column. */
-  grid-template-columns: 40px 1.1fr .9fr .9fr .7fr 1.2fr .6fr .45fr 180px;
+  grid-template-columns: 40px 1.1fr .9fr .9fr .7fr 1.1fr 1.1fr .6fr .45fr 180px;
 }
 /* Operator 2026-06-17: per-user "Lite Access" column.
    Width sized to fit Copy + Rotate buttons; renders empty for non-admin
    viewers (the cell returns "—" but still occupies the column). */
 .cp-users-table--lite-access .thead,
 .cp-users-table--lite-access .trow {
-  grid-template-columns: 40px 1.1fr .9fr .7fr 1.2fr .6fr .45fr 160px 180px;
+  grid-template-columns: 40px 1.1fr .9fr .7fr 1.1fr 1.1fr .6fr .45fr 160px 180px;
 }
 .cp-users-table--lite-access.with-tenant .thead,
 .cp-users-table--lite-access.with-tenant .trow {
-  grid-template-columns: 40px 1.1fr .9fr .9fr .7fr 1.2fr .6fr .45fr 160px 180px;
+  grid-template-columns: 40px 1.1fr .9fr .9fr .7fr 1.1fr 1.1fr .6fr .45fr 160px 180px;
 }
 .cp-users-table .row-actions {
   display: flex;

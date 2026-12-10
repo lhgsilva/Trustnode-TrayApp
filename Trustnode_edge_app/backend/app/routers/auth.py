@@ -197,6 +197,65 @@ class LoginRequest(BaseModel):
     password: str
 
 
+@router.post("/lite-session")
+def lite_session(payload: LoginRequest, request: Request) -> Dict[str, Any]:
+    """A Supabase session for the cloud Lite page, signed in by login NAME.
+
+    2026-12-10, reported: the Lite page sends what is typed straight to
+    Supabase as an e-mail, so a login name (or a login e-mail that is not
+    the recovery one) always failed there. This resolves the account the
+    same way the portal login does, runs the Supabase password grant with
+    the account's recovery e-mail, and returns the session Supabase minted
+    - the page then uses it as its own. The host stores nothing and never
+    tells the caller which e-mail the account uses. Portal only; same rate
+    limit and lockout as /login.
+    """
+    import requests
+    from app.services import cloud_services as _cs
+    if not _cs.portal_mode():
+        raise HTTPException(status_code=404, detail="not_available")
+    client_host = str(getattr(request.client, "host", "") or "unknown")
+    _check_rate_limit(client_host)
+    ident = str(payload.username or "").strip()
+    _remote = _client_is_remote(client_host)
+    if _remote:
+        _until = auth_store.locked_until(ident)
+        if _until:
+            raise HTTPException(status_code=423, detail=f"Account temporarily locked after repeated failures. Try again after {_until} UTC.")
+    row = _cp_user_by_identifier(ident)
+    from app.services import recovery_codes as _rc
+    sb_url, sb_anon = _rc.supabase_config()
+    body: Dict[str, Any] = {}
+    if row and str(row.get("status") or "active") == "active" and sb_url and sb_anon:
+        email = str(row.get("recovery_email") or row.get("email") or "")
+        if not _rc.is_deliverable(email):
+            email = f"{row.get('username')}@trustnode.local"
+        try:
+            r = requests.post(f"{sb_url}/auth/v1/token?grant_type=password",
+                              headers={"apikey": sb_anon, "Content-Type": "application/json"},
+                              json={"email": email, "password": str(payload.password or "")}, timeout=8)
+            if r.status_code == 200:
+                body = r.json() or {}
+        except Exception:
+            body = {}
+    if not body.get("access_token") or not body.get("refresh_token"):
+        try:
+            auth_store.record_login(ident, ok=False, remote_ip=client_host, detail="lite_session")
+        except Exception:
+            pass
+        if _remote:
+            _until = auth_store.record_failed_attempt(ident)
+            if _until:
+                raise HTTPException(status_code=423, detail=f"Account temporarily locked after repeated failures. Try again after {_until} UTC.")
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    try:
+        auth_store.clear_failed_attempts(ident)
+    except Exception:
+        pass
+    return {"ok": True, "access_token": body["access_token"], "refresh_token": body["refresh_token"]}
+
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str
@@ -689,6 +748,49 @@ def refresh(request: Request, response: Response) -> Dict[str, Any]:
     return {"ok": True, "token": fresh, "expires_in": _ttl, "user": user_public}
 
 
+def _portal_change_password(payload: Any, jwt_payload: Dict[str, Any], username: str) -> Dict[str, Any]:
+    """The portal's change-password: Supabase Auth checks the current
+    password and takes the new one; the row keeps a random hash.
+
+    A session that came from an emailed code (`pwreset`) proved control of
+    the recovery mailbox and is not asked for a current password."""
+    import secrets as _secrets
+    row = _cp_user_by_identifier(username)
+    if not row:
+        raise HTTPException(status_code=404, detail="user_not_found")
+    auth_email = str(row.get("recovery_email") or row.get("email") or "")
+    if not bool(jwt_payload.get("pwreset")):
+        if not _verify_against_supabase_auth(username, str(payload.current_password or ""), auth_email):
+            raise HTTPException(status_code=401, detail="current_password_incorrect")
+    from app.services.lite_user_mirror import mirror_user_upsert_sync
+    ok, why = mirror_user_upsert_sync(
+        tenant_id=str(row.get("tenant_id") or "default"), username=username,
+        password=str(payload.new_password), role=str(row.get("role") or "viewer"), email=auth_email,
+    )
+    if not ok:
+        raise HTTPException(status_code=503, detail=f"The new password could not be set in Supabase Auth: {why}")
+    try:
+        control_plane_store.set_user_password(
+            tenant_id=str(row.get("tenant_id") or "default"), username=username,
+            password=_secrets.token_urlsafe(32), must_change=False,
+        )
+    except Exception:
+        pass
+    try:
+        auth_store.clear_failed_attempts(username)
+    except Exception:
+        pass
+    new_user = {
+        "username": username,
+        "role": str(row.get("role") or "viewer"),
+        "permissions": row.get("permissions") or {},
+        "modules": row.get("modules") or [],
+        "tenant_id": str(row.get("tenant_id") or "default"),
+        "must_change_password": False,
+    }
+    return {"ok": True, "token": create_access_token(new_user), "user": new_user}
+
+
 @router.post("/change-password")
 def change_password(payload: ChangePasswordRequest, request: Request) -> Dict[str, Any]:
     """User changes their own password (typically after being issued a
@@ -713,6 +815,15 @@ def change_password(payload: ChangePasswordRequest, request: Request) -> Dict[st
     _policy_err = _password_policy_error(str(payload.new_password or ""), str(jwt_payload.get("role") or ""))
     if _policy_err:
         raise HTTPException(status_code=400, detail=_policy_err)
+
+    # 2026-12-10, reported from the portal's user menu: "current_password_incorrect"
+    # for a correct password. On the portal the row's hash is random on
+    # purpose - Supabase Auth holds the password - so the check below could
+    # never pass there. The portal asks Supabase and sets the new password
+    # in Supabase; nothing is written to the host but a fresh random hash.
+    from app.services import cloud_services as _cs
+    if _cs.portal_mode():
+        return _portal_change_password(payload, jwt_payload, username)
 
     # 2026-10-22: a session minted by /login-code/verify carries `pwreset`.
     # That holder proved control of the registered mailbox and cannot know
@@ -1019,6 +1130,11 @@ def _cp_user_by_identifier(identifier: str) -> Optional[Dict[str, Any]]:
     low = ident.lower()
     for r in rows:
         if str(r.get("username") or "").strip() == ident:
+            return dict(r)
+    # 2026-12-10, seen live: the owner typed the login name in lower case
+    # and got 401. A login name is matched without regard to case.
+    for r in rows:
+        if str(r.get("username") or "").strip().lower() == low:
             return dict(r)
     for r in rows:
         if str(r.get("email") or "").strip().lower() == low:

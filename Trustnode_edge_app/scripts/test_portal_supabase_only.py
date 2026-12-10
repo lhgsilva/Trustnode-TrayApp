@@ -184,6 +184,89 @@ def main() -> int:
           and _json_value('"[\\"a\\"]"', []) == ["a"] and _json_value({"x": 1}, {}) == {"x": 1}
           and _json_value(None, {}) == {} and _json_value("not json", []) == [])
 
+    # ------------------------------------------------ 2c: 2026-12-10 owner reports
+    print("\n2026-12-10: lower-case login name, change password, Lite by login name, Users columns")
+    hit = auth_router._cp_user_by_identifier("admin-master@trustnode")
+    check("a login name is found whatever its case", bool(hit) and hit.get("username") == "Admin-master@trustnode", hit)
+
+    cloud_services.portal_mode = lambda: True
+    cloud_services.cloud_services_enabled = lambda: True
+    seen = {"verify": [], "set": []}
+    auth_router._verify_against_supabase_auth = lambda uu, p, e="": (seen["verify"].append((uu, p, e)) or p == "OldPassw0rd!")
+    real_sync = lum.mirror_user_upsert_sync
+    lum.mirror_user_upsert_sync = lambda **kw: (seen["set"].append(kw) or (True, "ok"))
+    try:
+        out = auth_router._portal_change_password(
+            SimpleNamespace(current_password="OldPassw0rd!", new_password="NewPassw0rd!2"),
+            {"sub": "Admin-master@trustnode", "role": "admin"}, "Admin-master@trustnode")
+        check("change password on the portal asks Supabase for the current password",
+              seen["verify"] and seen["verify"][-1][2] == "owner2@example.com", seen["verify"])
+        check("  and sets the new one in Supabase, under the recovery e-mail",
+              out.get("ok") and seen["set"] and seen["set"][-1].get("password") == "NewPassw0rd!2"
+              and seen["set"][-1].get("email") == "owner2@example.com", seen["set"][-1:])
+        try:
+            auth_router._portal_change_password(
+                SimpleNamespace(current_password="wrong", new_password="NewPassw0rd!2"),
+                {"sub": "Admin-master@trustnode", "role": "admin"}, "Admin-master@trustnode")
+            code = 200
+        except HTTPException as exc:
+            code = exc.status_code
+        check("  a wrong current password is still refused", code == 401, code)
+        n = len(seen["verify"])
+        auth_router._portal_change_password(
+            SimpleNamespace(current_password="", new_password="NewPassw0rd!3"),
+            {"sub": "Admin-master@trustnode", "role": "admin", "pwreset": True}, "Admin-master@trustnode")
+        check("  a session from an emailed code is not asked for one", len(seen["verify"]) == n)
+    finally:
+        auth_router._verify_against_supabase_auth = real_verify
+        lum.mirror_user_upsert_sync = real_sync
+    src_auth = io.open(os.path.join(ROOT, "backend", "app", "routers", "auth.py"), encoding="utf-8").read()
+    k = src_auth.find("def change_password(")
+    check("  and /change-password routes the portal there before any local hash check",
+          0 < src_auth.find("_portal_change_password(payload", k) < src_auth.find("control_plane_store.authenticate_user(", k))
+
+    grants = []
+
+    class _Resp:
+        def __init__(self, code, body): self.status_code, self._b = code, body
+        def json(self): return self._b
+    real_post = requests.post
+    requests.post = lambda url, headers=None, json=None, timeout=None, **kw: (
+        grants.append(json) or (_Resp(200, {"access_token": "at", "refresh_token": "rt"})
+                               if json.get("password") == "pw-ok" else _Resp(400, {})))
+    try:
+        out = auth_router.lite_session(SimpleNamespace(username="admin-master@trustnode", password="pw-ok"), req)
+        check("the Lite page gets a Supabase session from a login NAME",
+              out.get("access_token") == "at" and out.get("refresh_token") == "rt"
+              and grants[-1].get("email") == "owner2@example.com", (out, grants[-1:]))
+        check("  the reply never names the account's e-mail", "owner2@example.com" not in repr(out))
+        try:
+            auth_router.lite_session(SimpleNamespace(username="Admin-master@trustnode", password="bad"), req)
+            code = 200
+        except HTTPException as exc:
+            code = exc.status_code
+        check("  a wrong password is 401", code == 401, code)
+        cloud_services.portal_mode = lambda: False
+        try:
+            auth_router.lite_session(SimpleNamespace(username="Admin-master@trustnode", password="pw-ok"), req)
+            code = 200
+        except HTTPException as exc:
+            code = exc.status_code
+        check("  and an edge does not offer it", code == 404, code)
+    finally:
+        requests.post = real_post
+        cloud_services.portal_mode, cloud_services.cloud_services_enabled = real_portal, real_enabled
+    lite_src = io.open(os.path.join(ROOT, "backend", "static", "lite_view", "index.html"), encoding="utf-8").read()
+    check("the Lite page falls back to the portal for a login name",
+          "/api/auth/lite-session" in lite_src and "supabase.auth.setSession(" in lite_src)
+    cloud_lite = os.path.join(ROOT, "web_cloud_readonly", "lite", "index.html")
+    check("  and the committed cloud bundle carries it (it is what the site serves)",
+          os.path.exists(cloud_lite) and "/api/auth/lite-session" in io.open(cloud_lite, encoding="utf-8").read())
+    check("the portal Users table shows the login and the recovery e-mail",
+          "<span>Login e-mail</span>" in appjs and "row?.recovery_email" in appjs)
+    mainpy = io.open(os.path.join(ROOT, "backend", "app", "main.py"), encoding="utf-8").read()
+    check("  /api/auth/lite-session is reachable without a token", '"/api/auth/lite-session",' in mainpy)
+
     # ------------------------------------------------ 2b: the emailed code as a login
     print("\nthe one-time code sent to the e-mail, as a way to sign in")
     real_vc = recovery_codes.verify_code

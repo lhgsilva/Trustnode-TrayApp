@@ -29131,7 +29131,8 @@ const getGatewayHealth = (gateway) => {
                             {isMasterAdmin ? <span>Tenant</span> : null}
                             <span>Company</span>
                             <span>Role</span>
-                            <span>Email</span>
+                            <span>Login e-mail</span>
+                            <span title="Where sign-in codes and password resets are sent (held by Supabase Auth)">Recovery e-mail</span>
                             <span>Status</span>
                             <span>MFA</span>
                             {/* Operator 2026-06-17: per-user Lite share token. Admin-only. */}
@@ -29164,6 +29165,7 @@ const getGatewayHealth = (gateway) => {
                                 <span>{String(customerNameById.get(String(row?.customer_id || "").trim()) || (row?.customer_id ? String(row.customer_id) : "-"))}</span>
                                 <span>{String(row?.role || "-")}</span>
                                 <span>{String(row?.email || "-")}</span>
+                                <span>{String(row?.recovery_email || "-")}</span>
                                 <span>{String(row?.status || "-")}</span>
                                 <span>{Boolean(row?.mfa_enabled) ? "yes" : "no"}</span>
                                 <span>
@@ -29197,7 +29199,7 @@ const getGatewayHealth = (gateway) => {
                               </div>
                             );
                           })}
-                          {!cpUsersFiltered?.length ? <div className="trow">{Array.from({ length: isMasterAdmin ? 10 : 9 }).map((_, i) => <span key={i}>{i === 3 ? "No users found" : "-"}</span>)}</div> : null}
+                          {!cpUsersFiltered?.length ? <div className="trow">{Array.from({ length: isMasterAdmin ? 11 : 10 }).map((_, i) => <span key={i}>{i === 3 ? "No users found" : "-"}</span>)}</div> : null}
                         </div>
                       </div>
                     </section>

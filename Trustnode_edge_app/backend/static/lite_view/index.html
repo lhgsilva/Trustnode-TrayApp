@@ -49,7 +49,7 @@ import {
 // ============================================================
 //: Stamped so a screenshot identifies the running bundle - a stale
 //: service-worker shell is otherwise indistinguishable from a fresh one.
-const LITE_BUILD = "v49-cloud-config-fix";
+const LITE_BUILD = "v50-login-name";
 
 let cfg = null;
 let supabase = null;
@@ -5136,9 +5136,39 @@ function LoginCard({ theme, onToggleTheme, onSignedIn }) {
     setBusy(true); setErr("");
     try {
       if (!user.trim() || !pw) throw new Error("Enter username and password");
-      const { data, error } = await supabase.auth.signInWithPassword({ email: user.trim(), password: pw });
-      if (error) throw error;
-      onSignedIn(data.session);
+      // 2026-12-10, reported: a login NAME (or a login e-mail that is not
+      // the account's recovery e-mail) always failed here, because Supabase
+      // only knows the recovery e-mail. Try Supabase directly when it looks
+      // like an e-mail; otherwise - or when Supabase refuses - ask the
+      // portal, which resolves the account and returns the session Supabase
+      // minted for it.
+      let session = null, firstErr = null;
+      if (user.includes("@")) {
+        const { data, error } = await supabase.auth.signInWithPassword({ email: user.trim(), password: pw });
+        if (!error && data && data.session) session = data.session; else firstErr = error;
+      }
+      if (!session) {
+        let resp = null;
+        try {
+          resp = await fetch(window.location.origin + "/api/auth/lite-session", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: user.trim(), password: pw }),
+          });
+        } catch (_netErr) { resp = null; }
+        if (resp && resp.ok) {
+          const tok = await resp.json();
+          const { data, error } = await supabase.auth.setSession({
+            access_token: tok.access_token, refresh_token: tok.refresh_token });
+          if (error) throw error;
+          session = data.session;
+        } else if (resp && resp.status === 423) {
+          const b = await resp.json().catch(() => ({}));
+          throw new Error(b.detail || "Account temporarily locked");
+        } else {
+          throw firstErr || new Error("Invalid login credentials");
+        }
+      }
+      onSignedIn(session);
     } catch (e) {
       // 2026-10-13: "Failed to fetch" is what the browser says for ANY
       // network-level failure, so it covered two completely different
@@ -5165,6 +5195,7 @@ function LoginCard({ theme, onToggleTheme, onSignedIn }) {
   const [code, setCode] = useState("");
   const sendMagic = async () => {
     if (!user.trim()) { setErr("Type your email above first"); return; }
+    if (!user.includes("@")) { setErr("Type your recovery e-mail above - the code is sent there."); return; }
     try {
       const { error } = await supabase.auth.signInWithOtp({
         email: user.trim(),
