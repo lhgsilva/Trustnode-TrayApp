@@ -92,6 +92,27 @@ def main() -> int:
             check(f"  {label}, every {n // 60} min: identical buckets", ok,
                   f"{len(raw)} raw vs {len(got)}; first diff {diff}")
     check("the rollup path was actually used", used_rollup >= 12, used_rollup)
+    # 2026-12-11: raw and rollup agreed with EACH OTHER and were both wrong -
+    # "last" was ordered by the second, then by the value's text. Compare with
+    # the truth: the reading with the greatest timestamp in the bucket.
+    def ep(t):
+        return datetime.strptime(t, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp()
+    f, t = windows[0][1], windows[0][2]
+    for n in (60, 300):
+        truth = {}
+        for r in rows:
+            e = ep(r["ts_utc"])
+            if fmt(datetime.fromtimestamp(e, timezone.utc)) < f or r["ts_utc"][:19] > t:
+                continue
+            b = int(e // n * n)
+            if b not in truth or e >= truth[b][0]:
+                truth[b] = (e, r["value"])
+        for label, raw_only in (("raw", True), ("rollup", False)):
+            got = app_store.bucket_series_rows(from_utc=f, to_utc=t, gateway="gw", tag="P", bucket_seconds=n, _raw_only=raw_only)
+            wrong = [(g["ts"], g["value_last"], truth.get(int(ep(g["ts"] + ".000")), (0, None))[1]) for g in got
+                     if abs(float(g["value_last"]) - float(truth.get(int(ep(g["ts"] + ".000")), (0, 1e18))[1])) > 1e-6]
+            check(f"  every {n // 60} min, {label}: 'last' is the LATEST reading of the bucket", not wrong,
+                  f"{len(wrong)} of {len(got)} wrong, e.g. {wrong[:2]}")
     raw = app_store.bucket_series_rows(from_utc=windows[0][1], to_utc=windows[0][2], gateway="gw", tag="P", bucket_seconds=30, _raw_only=True)
     got = app_store.bucket_series_rows(from_utc=windows[0][1], to_utc=windows[0][2], gateway="gw", tag="P", bucket_seconds=30)
     check("a bucket that is not whole minutes stays on the raw path, unchanged", raw == got)

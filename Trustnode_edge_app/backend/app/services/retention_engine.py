@@ -853,6 +853,11 @@ def _sql_ts_to_ms(text: str) -> Optional[int]:
 # value back off. 20 digits + 1 separator => value starts at offset 22.
 _TS_S = "CAST(strftime('%s', ts_utc) AS INTEGER)"
 _PAD = "printf('%020d', {ts})||char(31)||"
+# 2026-12-11: first/last are ORDERED by the millisecond. Ordering by _TS_S (the
+# second) left two readings of the same second to be ordered by their value
+# text, so a minute's "last" could be the earlier reading (measured: 391 of
+# 7,977 buckets at 0.5 s). first_ms / last_ms stay whole seconds as stored.
+_TS_MS = "CAST(round((julianday(ts_utc) - 2440587.5) * 86400000) AS INTEGER)"
 
 _ROLLUP_FROM_RAW = f"""
 INSERT INTO historian_rollup
@@ -863,11 +868,11 @@ SELECT
   :res, tenant_id, COALESCE(gateway_id,''), tag_name,
   ({_TS_S} / :res) * :res * 1000,
   COUNT(value), SUM(value), SUM(value*value), MIN(value), MAX(value),
-  CAST(NULLIF(substr(MIN({_PAD.format(ts=_TS_S)}IFNULL(CAST(value AS TEXT),'')), 22), '') AS REAL),
+  CAST(NULLIF(substr(MIN({_PAD.format(ts=_TS_MS)}IFNULL(CAST(value AS TEXT),'')), 22), '') AS REAL),
   MIN({_TS_S}) * 1000,
-  CAST(NULLIF(substr(MAX({_PAD.format(ts=_TS_S)}IFNULL(CAST(value AS TEXT),'')), 22), '') AS REAL),
+  CAST(NULLIF(substr(MAX({_PAD.format(ts=_TS_MS)}IFNULL(CAST(value AS TEXT),'')), 22), '') AS REAL),
   MAX({_TS_S}) * 1000,
-  NULLIF(substr(MAX({_PAD.format(ts=_TS_S)}IFNULL(value_text,'')), 22), ''),
+  NULLIF(substr(MAX({_PAD.format(ts=_TS_MS)}IFNULL(value_text,'')), 22), ''),
   MIN(quality), MAX(quality), SUM(CASE WHEN quality < 192 THEN 1 ELSE 0 END)
 FROM historian_readings
 WHERE tenant_id = :tenant AND ts_utc >= :from_ts AND ts_utc < :to_ts

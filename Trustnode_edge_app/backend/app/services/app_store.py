@@ -10105,12 +10105,17 @@ class AppStore:
         params.update(_df_params)
         # `last` = the value with the greatest timestamp in the bucket, via the
         # printf/char(31) ordering trick the rollup engine uses.
+        # 2026-12-11, measured in a 6 h soak: the key was the whole SECOND, so
+        # two readings in a bucket's last second (any interval under 1 s) were
+        # ordered by their value TEXT - "156.8" beat a later "113.12". 391 of
+        # 7,977 buckets at 0.5 s. The key is now the millisecond (same cost).
+        last_key = "CAST(round((julianday(ts_utc) - 2440587.5) * 86400000) AS INTEGER)"
         sql = f"""
             SELECT strftime('%Y-%m-%d %H:%M:%S', ({epoch} / :n) * :n, 'unixepoch') AS bucket_utc,
                    gateway_id, tag_name,
                    AVG(value) AS avg_value, MIN(value) AS min_value, MAX(value) AS max_value,
                    SUM(value) AS sum_value, COUNT(value) AS n_value,
-                   CAST(NULLIF(substr(MAX(printf('%020d', {epoch})||char(31)||IFNULL(CAST(value AS TEXT),'')), 22), '') AS REAL) AS last_value
+                   CAST(NULLIF(substr(MAX(printf('%020d', {last_key})||char(31)||IFNULL(CAST(value AS TEXT),'')), 22), '') AS REAL) AS last_value
             FROM historian_readings
             {where}
             GROUP BY ({epoch} / :n), gateway_id, tag_name

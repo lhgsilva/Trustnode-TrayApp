@@ -558,6 +558,7 @@ SOURCE_CHECKS = [
     ("whole-minute aggregate buckets from the rollup equal the raw grouping", "test_agg_bucket_rollup_exact.py"),
     ("a trigger chart finds the same run from the changes-only read as from raw", "test_trigger_changes_only.py"),
     ("dashboard widget title, text style, divider, text card and fine grid options", "test_dashboard_widget_style_options.mjs"),
+    ("the login screen does not poll; Diagnostics refreshes on request", "test_login_screen_quiet.py"),
     # 2026-10-20 storage work: the archive that let 7.8 GB of legacy files
     # go without losing the 10.6M readings only they still held; the four
     # retention dials that were declared and read by nothing; and the
@@ -623,9 +624,10 @@ SOURCE_CHECKS = [
 # A Job Object with KILL_ON_JOB_CLOSE kills whatever the check spawned when
 # the check ends, however it ends. Falls back to a plain call on non-Windows
 # or if the job cannot be created.
-def _run_contained(argv):
+def _run_contained(argv, run_env=None):
+    run_env = run_env or env
     if os.name != "nt":
-        return subprocess.call(argv, env=env, stdout=subprocess.DEVNULL,
+        return subprocess.call(argv, env=run_env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
     import ctypes
     from ctypes import wintypes
@@ -666,7 +668,7 @@ def _run_contained(argv):
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         k32.SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                                     ctypes.byref(info), ctypes.sizeof(info))
-    proc = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, env=run_env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     if job:
         # Assigned immediately after spawn: `python -m app` takes seconds to
@@ -693,7 +695,19 @@ for label, script in ([] if _skip_source else SOURCE_CHECKS):
     # hand and therefore not run - the dashboard layout one had been broken
     # by an extensionless import for days without anybody noticing.
     _exe = "node" if script.endswith(".mjs") else sys.executable
-    rc = _run_contained([_exe, os.path.join(HERE, script)])
+    # 2026-12-11: every check builds its throwaway stores in %TEMP% and most
+    # never remove them - 2,584 folders, 37.5 GB, on the dev machine, whose
+    # C: drive reached 0.2 GB free under a 6 h soak (the app's own store is on
+    # C:). Each check now gets a TEMP of its own, removed when it ends (after
+    # its job object has ended every process that could hold a file there).
+    import shutil as _shutil
+    import tempfile as _tempfile
+    _check_tmp = _tempfile.mkdtemp(prefix="tn-gate-check-")
+    _check_env = dict(env, TEMP=_check_tmp, TMP=_check_tmp, TMPDIR=_check_tmp)
+    try:
+        rc = _run_contained([_exe, os.path.join(HERE, script)], _check_env)
+    finally:
+        _shutil.rmtree(_check_tmp, ignore_errors=True)
     print("  {0:26s}: {1}".format(label, "PASS" if rc == 0 else "FAIL"), flush=True)
     if rc != 0:
         print("RELEASE GATE: FAIL - do NOT commit. Run "

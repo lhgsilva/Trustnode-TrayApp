@@ -1233,3 +1233,50 @@ app: one batch 6.59 MB / ~0.4 s -> 2.78 MB / 0.26 s; each trigger read
 2.07 MB -> 907 B. The first gate run failed "more than one gateway is
 reporting" only because it started 17 s after launch and the app-metrics
 source writes every 30 s - **let the app run a minute before the gate.**
+
+## 21. A 6 h soak, and what it found — 2026-12-11
+
+The 19:16 build ran 6 h on the real L33ER beside a feature probe (every
+10 min: the changes-only trigger read against raw, rollup aggregates against
+raw buckets, a heavy profile batch) and the process monitor, with the page
+process killed once at 2 h. Gate PASS, 43,198 of 43,198 readings per tag,
+36 of 36 probe cycles exact. Three things it found, all fixed:
+
+- **The login screen polled for nothing and the window grew ~55 MB/h.**
+  Nobody was signed in; the page process went 102 -> 306 MB (again after
+  the reload). JS heap and DOM flat, no paint. Ruled out by measurement: the
+  HTTP cache (disabled - same rate), the requests themselves (0.2-0.7 KB
+  each, bounded), performance entries, localStorage. Blocking the three
+  polls stopped it: gateway status every 2 s (401), the startup read
+  retrying every 15 s (401), the device probe every 10 s (a TCP connection
+  to every controller). Now none of them runs before sign-in; a 401 before
+  sign-in makes the startup read WAIT and run once on sign-in - the SAME
+  read, so saving still opens only after a successful read (and someone
+  signed in and still refused keeps retrying). Measured on the built app:
+  1.1 -> 0.3 MB/min. `test_login_screen_quiet.py`.
+  **A signed-in window has not been measured yet** - that is the customer's
+  case and the next thing to look at.
+- **Diagnostics refreshed every 4 s**; once a minute now, Refresh reads at
+  once (owner: "if we need, we use the refresh button").
+- **An aggregate's "last" was ordered by the second, then by value TEXT.**
+  Raw buckets and the rollup agreed with each other and were both wrong for
+  two readings in a bucket's last second: 391 of 7,977 buckets at 0.5 s.
+  Ordered by the millisecond now (same cost); stored first_ms/last_ms stay
+  whole seconds, minutes already rolled keep their old value.
+  `test_agg_bucket_rollup_exact.py` now checks against the true latest reading
+  (old code: 53 of 119 wrong).
+- **The gate filled the C: drive.** Checks leave their stores in %TEMP%:
+  2,584 folders, 37.5 GB, plus four `python -m app` test backends left
+  running since November, writing to them. C: reached 0.2 GB free under the
+  soak (the live store is on C:); retention logged "disk critically low"
+  but only ever pruned by the 1-day policy. Each gate check now gets its own
+  TEMP, removed when it ends (measured: 134 folders before a full source
+  stage, 134 after). Check `Get-PSDrive C` before a long run, and stop any
+  backend a hand-run test leaves behind.
+- **`git stash` rewrites LF sources as CRLF here**, and the App.jsx
+  function-extraction tests then fail - it cost one 1.5 h source stage.
+  Compare against `git show HEAD:path` copies instead.
+
+Gate on the running 05:33 build: 161 source checks PASS; 10 min delivery
+196.8%, cadence max 0.6 s, holes 0, freshness p95 0.50 s; every tag 1,437
+rows, max step 0.53 s; login-screen window +3 MB in 10 min (was +11).

@@ -6447,6 +6447,12 @@ function AppShell() {
         stopped = true;
       };
     }
+    // 2026-12-11, measured in a 6 h soak: the window sat on the login screen
+    // and its page process grew ~55 MB an hour; blocking this poll (every 2 s,
+    // answered 401 before sign-in), the startup read's retry and the device
+    // probe stopped it. Nothing on the login screen reads gateway status.
+    // The effect re-runs when the user signs in (currentUser is a dependency).
+    if (!currentUser?.username) return undefined;
     const refresh = async () => {
       if (inFlight || stopped) return;
       inFlight = true;
@@ -7286,6 +7292,10 @@ function AppShell() {
     devicesRef.current = devices;
   }, [devices]);
 
+  // 2026-12-11: the startup read below waits for a sign-in after a 401
+  // (see there); these two refs carry that across to the sign-in effect.
+  const bootstrapAfterSignInRef = useRef(null);
+  const signedInRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     // RETRY UNTIL A READ SUCCEEDS (operator 2026-10-07: "startup needing to
@@ -7354,6 +7364,15 @@ function AppShell() {
         if (!cancelled) {
           setConfigReadOk(false);
           setConfigReadError(String(err?.message || err || "unknown error"));
+          // 2026-12-11: before sign-in the read is refused (401) and stays
+          // refused, so retrying every 15 s only cost the window memory. Wait
+          // for the sign-in instead; that runs THIS read again, which is the
+          // one that opens saving (appStorePayloadEverHydratedRef).
+          // Someone already signed in and still refused: keep retrying.
+          if (Number(err?.status) === 401 && !signedInRef.current) {
+            bootstrapAfterSignInRef.current = () => { if (!cancelled) loadAppStore(); };
+            return;
+          }
           // ... and come back for it. 2s, 4s, 8s, then every 15s.
           attempt += 1;
           const delay = Math.min(15000, 2000 * Math.pow(2, attempt - 1));
@@ -7385,6 +7404,15 @@ function AppShell() {
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [isHostedWebClient]);
+
+  // The startup read that was refused before sign-in runs again now.
+  useEffect(() => {
+    signedInRef.current = Boolean(currentUser?.username);
+    if (!currentUser?.username) return;
+    const pending = bootstrapAfterSignInRef.current;
+    bootstrapAfterSignInRef.current = null;
+    if (typeof pending === "function") pending();
+  }, [currentUser?.username]);
 
   useEffect(() => {
     if (!currentUser?.username) return;
@@ -8596,6 +8624,9 @@ function AppShell() {
   // a real reason on failure.
   useEffect(() => {
     if (isHostedWebClient && endpointMode === "cloud") return;
+    // 2026-12-11: not before sign-in - nobody can see a device's state on the
+    // login screen, and each probe opens a TCP connection to every controller.
+    if (!currentUser?.username) return;
     let stopped = false;
     const runProbe = async () => {
       if (stopped) return;
@@ -8670,7 +8701,7 @@ function AppShell() {
       stopped = true;
       clearInterval(timer);
     };
-  }, [endpointMode, isHostedWebClient, devices.length, dbConnections.length]);
+  }, [endpointMode, isHostedWebClient, devices.length, dbConnections.length, currentUser?.username]);
 
   // Operator 2026-06-24: BOOT PROBE. Runs after hydration and on
   // every Retry click (bootProbeNonce bump). Verifies every

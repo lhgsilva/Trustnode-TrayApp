@@ -19,7 +19,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getSystemDiagnostics } from "../../api";
 
-const REFRESH_MS = 4000;
+// 2026-12-11, owner: "we don't need that often - if we need, we can use the
+// refresh button". Once a minute; Refresh reads at once.
+const REFRESH_MS = 60000;
 
 function bytes(n) {
   const v = Number(n || 0);
@@ -92,7 +94,7 @@ export default function DiagnosticsPage({ canRefresh = true }) {
   const inFlight = useRef(false);
 
   const load = useCallback(async () => {
-    // One request at a time. A snapshot slower than the 4 s tick used to get
+    // One request at a time. A snapshot slower than the old 4 s tick used to get
     // another one stacked behind it on every tick, each waiting 20 s.
     if (inFlight.current) return;
     inFlight.current = true;

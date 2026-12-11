@@ -1278,7 +1278,11 @@ export async function getAppStoreBootstrap() {
     }
   }
   if (!res) throw (lastErr || new Error("App store bootstrap fetch failed"));
-  if (!res.ok) throw new Error("App store bootstrap fetch failed");
+  if (!res.ok) {
+    const err = new Error("App store bootstrap fetch failed");
+    err.status = res.status;          // 401 = not signed in yet (App waits for sign-in)
+    throw err;
+  }
   return res.json();
 }
 
